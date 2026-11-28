@@ -1,10 +1,30 @@
-import {put,head} from '@vercel/blob';
+import {neon} from '@neondatabase/serverless';
 import crypto from 'node:crypto';
 import Stripe from 'stripe';
-const E=process.env,P=`db-${E.DB_SECRET}/`;
+const E=process.env;
 const stripe=E.STRIPE_SECRET_KEY?new Stripe(E.STRIPE_SECRET_KEY):null;
-const rd=async(n,d)=>{try{const b=await head(P+n+'.json');return await(await fetch(b.url+'?t='+Date.now(),{cache:'no-store'})).json()}catch{return d}};
-const wr=(n,v)=>put(P+n+'.json',JSON.stringify(v),{access:'public',addRandomSuffix:false,allowOverwrite:true,contentType:'application/json',cacheControlMaxAge:60});
+/* ---------- Stockage : base Neon (Postgres) ---------- */
+const sql=E.DATABASE_URL?neon(E.DATABASE_URL):null;
+let READY=null;
+const dbq=async(text,params=[])=>{
+  if(!sql)throw new Error('DATABASE_URL manquant dans les variables Vercel (base Neon)');
+  if(!READY)READY=sql.query('CREATE TABLE IF NOT EXISTS kv (name text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())').then(()=>sql.query('CREATE TABLE IF NOT EXISTS img (id text PRIMARY KEY, type text NOT NULL, data text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())')).catch(e=>{READY=null;throw e});
+  await READY;return sql.query(text,params);
+};
+/* Cache mémoire de 15 s pour les données qui changent rarement */
+const RC=globalThis.__rc||(globalThis.__rc=new Map()),CN=['maintenance','services','products','settings'];
+/* Lecture : une absence renvoie la valeur par défaut, mais une panne de base provoque une erreur (jamais de données vides par erreur) */
+const rd=async(n,d)=>{
+  const c=CN.includes(n)&&RC.get(n);if(c&&c.t>Date.now()-15000)return c.v;
+  const r=await dbq('SELECT value FROM kv WHERE name=$1',[n]);
+  if(!r.length)return d;
+  let v=r[0].value;if(typeof v==='string'){try{v=JSON.parse(v)}catch{}}
+  if(CN.includes(n))RC.set(n,{t:Date.now(),v});return v;
+};
+const wr=async(n,v)=>{
+  await dbq('INSERT INTO kv(name,value) VALUES($1,$2::jsonb) ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value, updated_at=now()',[n,JSON.stringify(v)]);
+  if(CN.includes(n))RC.set(n,{t:Date.now(),v});
+};
 const sign=s=>crypto.createHmac('sha256',E.SESSION_SECRET).update(s).digest('base64url');
 const hash=(pw,salt=crypto.randomBytes(16).toString('hex'))=>salt+':'+crypto.scryptSync(pw,salt,32).toString('hex');
 const ok=(pw,h)=>{const a=Buffer.from(hash(pw,h.split(':')[0])),b=Buffer.from(h);return a.length===b.length&&crypto.timingSafeEqual(a,b)};
@@ -39,8 +59,9 @@ const upload=async b=>{
   let buf;try{buf=Buffer.from(String(b.data||''),'base64')}catch{buf=Buffer.alloc(0)}
   const k=buf.length&&buf.length<=3.3e6?Object.keys(IMGK).find(k=>IMGK[k](buf)):null;
   if(!k)return[400,{error:'Image invalide : JPG, PNG, GIF ou WebP, 3 Mo maximum'}];
-  const r=await put('img/'+uid()+'.'+k,buf,{access:'public',contentType:IMGM[k]});
-  return[200,{url:r.url}];
+  const id=uid()+uid()+'.'+k;
+  await dbq('INSERT INTO img(id,type,data) VALUES($1,$2,$3)',[id,IMGM[k],buf.toString('base64')]);
+  return[200,{url:(E.SITE_URL||'https://didjotheshop.teamdtk.fr').replace(/\/$/,'')+'/api/img/'+id}];
 };
 
 /* ---------- Services (support, service client…) et boîtes mail Resend ---------- */
@@ -50,16 +71,7 @@ const LEGACY=['orders','products','contact','bulkmail','shipping'];
 const PERMP={'admin/product':'products','admin/upload':'products','admin/order':'orders','admin/mail-html':'bulkmail','admin/shipping':'shipping'};
 const RESERVED=['www','mail','smtp','imap','pop','api','send','inbound','resend','ftp','admin','shop','autodiscover','didjotheshop','ns1','ns2'];
 const DEFSV=[
-  {id:'support',name:'Support',sub:'support',alias:'support',perms:['orders'],approveMail:true,approveActions:true},
-  {id:'client',name:'Service client',sub:'client',alias:'client',perms:['orders','bulkmail'],approveMail:true,approveActions:true},
-  {id:'logistique',name:'Commandes & logistique',sub:'logistique',alias:'logistique',perms:['orders','shipping'],approveMail:true,approveActions:true},
-  {id:'retours',name:'Retours & remboursements',sub:'retours',alias:'retours',perms:['orders'],approveMail:true,approveActions:true},
-  {id:'vendeurs',name:'Vendeurs (marketplace)',sub:'vendeurs',alias:'vendeurs',perms:[],approveMail:true,approveActions:true},
-  {id:'partenariats',name:'Partenariats & collaborations',sub:'partenariats',alias:'partenariats',perms:['products'],approveMail:true,approveActions:true},
-  {id:'catalogue',name:'Catalogue & articles',sub:'catalogue',alias:'catalogue',perms:['products'],approveMail:true,approveActions:true},
-  {id:'communication',name:'Communication & newsletters',sub:'communication',alias:'communication',perms:['bulkmail'],approveMail:true,approveActions:true},
-  {id:'facturation',name:'Facturation & comptabilité',sub:'facturation',alias:'facturation',perms:['orders'],approveMail:true,approveActions:true},
-  {id:'juridique',name:'Juridique & RGPD',sub:'juridique',alias:'juridique',perms:[],approveMail:true,approveActions:true}
+  {id:'support',name:'Support',sub:'support',alias:'support',perms:['orders','products','contact','bulkmail','shipping'],approveMail:true,approveActions:true}
 ];
 const mbxName=key=>'mbx-'+String(key).replace(/[^a-z0-9]/gi,'-');
 const mbxRead=async key=>{const d=await rd(mbxName(key),{in:[],out:[]});d.in=d.in||[];d.out=d.out||[];return d};
@@ -140,6 +152,14 @@ export default async function h(req,res){try{return await main(req,res)}catch(e)
 async function main(req,res){
   const path=new URL(req.url,'http://x').pathname.replace(/^\/api\//,'').replace(/\/$/,'');
   const qs=new URL(req.url,'http://x').searchParams;
+  if(path.startsWith('img/')){
+    const id=path.slice(4);
+    if(!/^[a-f0-9]{24}\.(jpg|png|gif|webp)$/.test(id))return res.status(404).end();
+    const r=await dbq('SELECT type,data FROM img WHERE id=$1',[id]);
+    if(!r.length)return res.status(404).end();
+    res.setHeader('Content-Type',r[0].type);res.setHeader('Cache-Control','public, max-age=31536000, immutable');res.setHeader('X-Content-Type-Options','nosniff');
+    return res.status(200).end(Buffer.from(r[0].data,'base64'));
+  }
   const b=req.body||{},send=(c,o)=>res.status(c).json(o);
   const SITE=(E.SITE_URL||'https://didjotheshop.teamdtk.fr').replace(/\/$/,''),origin=SITE,host=req.headers['x-forwarded-host']||req.headers.host;
   res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');
@@ -575,6 +595,23 @@ async function main(req,res){
     return send(200,{html:String(j.data?.content||'')});
   }
 
+  if(path==='admin/backup'){
+    if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
+    const r=await dbq('SELECT name,value FROM kv ORDER BY name');
+    return send(200,{date:Date.now(),data:Object.fromEntries(r.map(x=>[x.name,x.value]))});
+  }
+  if(path==='admin/migrate-blob'){
+    if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
+    const cur=await rd('users',[]);
+    if(cur.length>1&&b.force!==true)return send(409,{error:'La base Neon contient déjà des comptes : migration refusée pour ne rien écraser'});
+    let list;try{({list}=await import('@vercel/blob'))}catch{return send(500,{error:'@vercel/blob n\'est pas installé : garde-le dans package.json pour migrer'})}
+    const pre='db-'+E.DB_SECRET+'/',done=[];let cursor;
+    try{do{const r=await list({prefix:pre,cursor,limit:1000});
+      for(const bl of r.blobs){const name=bl.pathname.slice(pre.length).replace(/\.json$/,'');if(!/^[\w-]{1,80}$/.test(name))continue;const v=await(await fetch(bl.url+'?t='+Date.now())).json();await wr(name,v);done.push(name)}
+      cursor=r.hasMore?r.cursor:undefined}while(cursor)}
+    catch(e){return send(502,{error:'Lecture de Vercel Blob impossible : '+e.message,migrated:done})}
+    return send(200,{migrated:done});
+  }
   if(path==='admin/maintenance'){
     const on=!!b.on;
     if(!!MT.on===on)return send(200,{on,sent:0,total:0,unchanged:true});
