@@ -64,6 +64,31 @@ const upload=async b=>{
   return[200,{url:(E.SITE_URL||'https://didjotheshop.teamdtk.fr').replace(/\/$/,'')+'/api/img/'+id}];
 };
 
+/* ---------- Factures ---------- */
+const eurc=c=>(c/100).toFixed(2).replace('.',',')+' €';
+const invoiceHtml=(o,users)=>{
+  const co=E.COMPANY_NAME||'DidjoTheSHOP';
+  const head=[E.COMPANY_ADDRESS,E.COMPANY_SIRET?'SIRET : '+E.COMPANY_SIRET:'',E.COMPANY_VAT?'N° de TVA : '+E.COMPANY_VAT:'','contact@teamdtk.fr'].filter(Boolean).map(esc).join('<br>');
+  const note=E.INVOICE_VAT_NOTE||'TVA non applicable, art. 293 B du CGI';
+  const u=users.find(x=>x.id===o.userId)||{},b=o.billing||{},ad=b.address||{};
+  const bill=[b.name||u.name||'',o.email,ad.line1,ad.line2,[ad.postal_code,ad.city].filter(Boolean).join(' '),ad.country].filter(Boolean).map(esc).join('<br>');
+  const td='padding:8px;border-bottom:1px solid #e5e7eb';
+  const lines=(o.items||[]).map(i=>{const sh=i.sellerId?((users.find(x=>x.id===i.sellerId)||{}).seller||{}).shop:'';return `<tr><td style="${td}">${esc(i.name)}${i.virtual?' (virtuel)':''}${i.sub?' (abonnement mensuel)':''}${sh?`<br><small style="color:#6b7280">Vendu par ${esc(sh)}</small>`:''}</td><td style="${td};text-align:right">${i.qty}</td><td style="${td};text-align:right">${eurc(i.price)}</td><td style="${td};text-align:right">${eurc(i.price*i.qty)}</td></tr>`}).join('');
+  const ship=`<tr><td style="${td}">Livraison${o.relay?' (point relais)':''}</td><td style="${td}"></td><td style="${td}"></td><td style="${td};text-align:right">${o.shipping>0?eurc(o.shipping):(o.plus?'Offerte (Plus)':'Offerte')}</td></tr>`;
+  const disc=o.paidAmount!=null&&o.paidAmount<o.total?o.total-o.paidAmount:0;
+  const paid=o.paidAmount!=null?o.paidAmount:o.total;
+  const dte=d=>new Date(d).toLocaleDateString('fr-FR');
+  return `<div style="font-family:Arial,sans-serif;font-size:14px;color:#142033;max-width:680px;border:1px solid #e5e7eb;border-radius:8px;padding:24px;margin:12px 0">
+<table style="width:100%"><tr><td style="vertical-align:top"><b style="font-size:20px">${esc(co)}</b><br><span style="color:#6b7280">${head}</span></td><td style="vertical-align:top;text-align:right"><b style="font-size:18px">FACTURE</b><br>N° ${esc(o.invoice.no)}<br>Date : ${dte(o.invoice.date)}<br>Commande : ${esc(o.id)}</td></tr></table>
+<p style="margin:18px 0 4px"><b>Facturé à</b></p><p style="margin:0">${bill}</p>
+${o.address?`<p style="margin:12px 0 0;color:#374151"><b>${o.relay?'Livraison en point relais':'Adresse de livraison'}</b><br>${esc(String(o.address).replace(/^POINT RELAIS : /,''))}</p>`:''}
+<table style="width:100%;border-collapse:collapse;margin-top:18px"><tr style="background:#f3f4f6"><th style="padding:8px;text-align:left">Désignation</th><th style="padding:8px;text-align:right">Qté</th><th style="padding:8px;text-align:right">Prix unitaire</th><th style="padding:8px;text-align:right">Total</th></tr>${lines}${ship}</table>
+${disc?`<p style="text-align:right;margin:10px 0 0">Remise (code promotionnel) : -${eurc(disc)}</p>`:''}
+<p style="text-align:right;font-size:17px;margin:10px 0 0"><b>Total payé : ${eurc(paid)}</b></p>
+<p style="color:#6b7280;font-size:12px;margin:16px 0 0">${esc(note)}<br>Facture acquittée le ${dte(o.invoice.date)} : paiement par carte bancaire via Stripe.</p></div>`;
+};
+const invoicePage=(o,users)=>`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Facture ${esc(o.invoice.no)}</title><style>body{margin:0;padding:16px;background:#f9fafb;font-family:Arial,sans-serif}@media print{.np{display:none}body{background:#fff;padding:0}}</style></head><body><p class="np" style="text-align:center"><button onclick="print()" style="padding:10px 18px;font-size:15px">🖨️ Imprimer ou enregistrer en PDF</button></p><div style="display:flex;justify-content:center">${invoiceHtml(o,users)}</div></body></html>`;
+
 /* ---------- Services (support, service client…) et boîtes mail Resend ---------- */
 const MD=(E.MAIL_DOMAIN||'teamdtk.fr').toLowerCase();
 const PERMS={orders:'Commandes : voir, changer le statut, ajouter le suivi',products:'Articles : ajouter, modifier, supprimer, collaborations',contact:'Boîte mail contact (Zoho)',bulkmail:'Envoyer des mails aux clients (onglet Envoi mail)',shipping:'Modifier les frais de livraison'};
@@ -183,6 +208,15 @@ async function main(req,res){
     return sent?send(200,{step:'code',email:u.email,method:'mail'}):send(502,{error:"Impossible d'envoyer le code, réessaie plus tard"});
   };
   const stripeCustomer=async u=>{if(!u.stripeId){const c=await stripe.customers.create({email:u.email,name:u.name,metadata:{userId:u.id}});u.stripeId=c.id;await wr('users',users)}return u.stripeId};
+  /* Facture : numéro continu (FA-année-00001), envoyée une seule fois par mail au paiement */
+  const sendInvoice=async(o,orders,again)=>{
+    if(!o.invoice){const y=new Date().getFullYear(),c=await rd('invoice-counter',{year:y,n:0});if(c.year!==y){c.year=y;c.n=0}c.n++;await wr('invoice-counter',c);o.invoice={no:`FA-${y}-${String(c.n).padStart(5,'0')}`,date:Date.now()}}
+    let sent=false;
+    try{const name=(users.find(u=>u.id===o.userId)||{}).name||'';
+      sent=await mail(o.email,`Ta facture ${o.invoice.no} (commande ${o.id})`,`<div style="font-family:Arial,sans-serif;color:#142033"><p>Bonjour ${esc(name)}, merci pour ton paiement ! Voici ta facture${again?' (renvoyée à ta demande)':''}.</p>${invoiceHtml(o,users)}<p style="color:#6b7280;font-size:13px">Tu peux aussi la retrouver à tout moment dans ton compte : <a href="${origin}/#compte">Mon compte, Mes commandes</a>.</p></div>`)}
+    catch(e){console.error('Facture',e.message)}
+    o.invoiceSent=!!sent;await wr('orders',orders);return sent;
+  };
   /* Abonnement DidjoTheSHOP Plus : statut lu chez Stripe (mis en cache 5 min) */
   const plusRefresh=async(u,force)=>{
     if(!stripe||!u.stripeId)return false;
@@ -464,6 +498,12 @@ async function main(req,res){
     const s=await stripe.checkout.sessions.create({ui_mode:'hosted_page',mode:'subscription',customer:await stripeCustomer(user),client_reference_id:user.id,metadata:{kind:'plus',userId:user.id},subscription_data:{metadata:{kind:'plus',userId:user.id}},line_items:[{quantity:1,price_data:{currency:'eur',unit_amount:iv==='year'?PLUS.year:PLUS.month,recurring:{interval:iv},product_data:{name:'DidjoTheSHOP Plus – '+(iv==='year'?'annuel':'mensuel'),description:'Livraison offerte et livraison plus rapide en point relais'}}}],success_url:origin+'/?plus=ok',cancel_url:origin+'/#plus',allow_promotion_codes:true,payment_method_collection:'always'});
     return send(200,{url:s.url});
   }
+  if(path==='invoice'){
+    const o=(await rd('orders',[])).find(x=>x.id===String(qs.get('id')||'')&&(admin||x.userId===user.id));
+    if(!o||!o.paid||!o.invoice)return send(404,{error:'Facture introuvable'});
+    res.setHeader('Content-Type','text/html; charset=utf-8');res.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src https: data:");
+    return res.status(200).end(invoicePage(o,users));
+  }
   if(path==='orders')return send(200,(await rd('orders',[])).filter(o=>o.userId===user.id&&!o.archived).reverse());
   if(path==='order'){
     const prods=await rd('products',[]),{shipping}=await rd('settings',{shipping:0});
@@ -497,10 +537,10 @@ async function main(req,res){
     if(!stripe)return send(500,{error:'STRIPE_SECRET_KEY manquant dans les variables Vercel'});
     let orders,o;for(let i=0;i<4;i++){orders=await rd('orders',[]);o=orders.find(x=>x.id===b.orderId&&x.userId===user.id);if(o)break;await new Promise(r=>setTimeout(r,1200))}
     if(!o)return send(404,{error:'Commande introuvable'});
-    if(o.paid){if(!o.transferred&&o.sessionId){await payout(o).catch(e=>console.error('Payout',e.message));await wr('orders',orders)}return send(200,{paid:true})}
+    if(o.paid){if(!o.transferred&&o.sessionId){await payout(o).catch(e=>console.error('Payout',e.message));await wr('orders',orders)}if(o.invoice&&!o.invoiceSent)await sendInvoice(o,orders);return send(200,{paid:true})}
     if(path==='pay')return send(200,{url:await checkout(o,orders)});
     const s=o.sessionId?await stripe.checkout.sessions.retrieve(o.sessionId):null;
-    if(s&&s.payment_status==='paid'&&s.client_reference_id===o.id){o.paid=true;o.paidAmount=s.amount_total;await payout(o).catch(e=>console.error('Payout',e.message));await wr('orders',orders);await mail(user.email,`Paiement reçu pour la commande ${o.id}`,`<p>Merci ! Le paiement pour la commande <b>${o.id}</b> est bien reçu.</p>`);return send(200,{paid:true})}
+    if(s&&s.payment_status==='paid'&&s.client_reference_id===o.id){o.paid=true;o.paidAmount=s.amount_total;const cd=s.customer_details||{},ca=cd.address||null;o.billing={name:String(cd.name||'').slice(0,120),address:ca?{line1:String(ca.line1||'').slice(0,120),line2:String(ca.line2||'').slice(0,120),postal_code:String(ca.postal_code||'').slice(0,20),city:String(ca.city||'').slice(0,80),country:String(ca.country||'').slice(0,40)}:null};await payout(o).catch(e=>console.error('Payout',e.message));await sendInvoice(o,orders);return send(200,{paid:true})}
     return send(200,{paid:false});
   }
 
@@ -595,10 +635,26 @@ async function main(req,res){
     return send(200,{html:String(j.data?.content||'')});
   }
 
+  if(path==='admin/invoice-send'){
+    if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
+    const orders=await rd('orders',[]),o=orders.find(x=>x.id===b.id);
+    if(!o||!o.paid)return send(404,{error:'Commande payée introuvable'});
+    const ok2=await sendInvoice(o,orders,true);
+    return ok2?send(200,{}):send(502,{error:"La facture est enregistrée mais le mail n'a pas pu être envoyé (vérifie Resend)"});
+  }
   if(path==='admin/backup'){
     if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
     const r=await dbq('SELECT name,value FROM kv ORDER BY name');
     return send(200,{date:Date.now(),data:Object.fromEntries(r.map(x=>[x.name,x.value]))});
+  }
+  if(path==='admin/restore'){
+    if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
+    if(b.replace!==true)return send(400,{error:'Confirmation requise'});
+    const items=b.data&&typeof b.data==='object'&&!Array.isArray(b.data)?Object.entries(b.data):(b.name?[[b.name,b.value]]:[]);
+    const done=[];
+    for(const[n,v]of items){if(!/^[\w-]{1,80}$/.test(n)||v===null||typeof v!=='object')continue;await wr(n,v);done.push(n)}
+    if(!done.length)return send(400,{error:'Fichier vide ou invalide : il doit contenir du JSON (par exemple users.json)'});
+    return send(200,{restored:done});
   }
   if(path==='admin/migrate-blob'){
     if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
