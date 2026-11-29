@@ -1,6 +1,6 @@
 <!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin · DidjoTheSHOP</title><link rel="stylesheet" href="/style.css">
 <style>
-main{max-width:none;padding:20px clamp(12px,3vw,40px) 80px}.form{max-width:none}.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0 16px}.tabs{flex-wrap:wrap}.tw{overflow-x:auto}
+main{max-width:none;padding:20px clamp(12px,3vw,40px) 80px}.form{max-width:none}.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0 16px}.tabs{flex-wrap:wrap}.tw{overflow-x:auto}.stg{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-top:14px}
 .tabs button{display:inline-flex;align-items:center}.ti{margin-right:6px}
 .tb{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border:1px solid var(--line);border-bottom:0;border-radius:10px 10px 0 0;background:var(--card);position:sticky;top:60px;z-index:4}
 .tb button,.tb select,.tb input{width:auto;padding:6px 10px;font-size:.9rem}.tb input[type=color]{padding:2px;height:34px;width:42px}
@@ -62,6 +62,7 @@ const unX=()=>BX.reduce((a,b)=>a+(b.unread||0),0);
 const svcName=id=>((D.services||[]).find(s=>s.id===id)||{}).name||'Aucun (accès par défaut)';
 const TABS=()=>{const t=[];
  if(hasP('orders'))t.push(['orders','Commandes','📦'],['archive','Archives','🗂️']);
+ if(isAdm())t.push(['stats','Statistiques','📊']);
  if(hasP('products'))t.push(['products','Articles','🛍️']);
  if(BX.length)t.push(['mbx','Mes boîtes'+(unX()?' ('+unX()+')':''),'📬']);
  if(D.zoho)t.push(['box','Contact (Zoho)'+(UN?' ('+UN+')':''),'📥']);
@@ -101,6 +102,8 @@ products:()=>`<div class="card form"><h2 style="margin-top:0">Nouvel article</h2
 <p><button onclick="prod()">${isAdm()?"Ajouter l'article":"Proposer l'article (validation requise)"}</button></p></div><h2>Articles en ligne</h2><div class="tw"><table>${D.products.map(p=>`<tr><td>${p.image?`<img src="${esc(p.image)}" width="56" alt="">`:''}</td><td><b>${esc(p.name)}</b><br>${eur(p.price)}${p.sub?' / mois':''}${p.collab?`<br>🤝 <b>${esc(p.collab.brand)}</b>${p.collab.email?` <span class="mut">${esc(p.collab.email)}</span>`:''}`:''}<br><a href="/p/${p.id}" target="_blank">Voir la page</a></td><td><select onchange="kind('${p.id}',this.value)"><option value="0" ${p.virtual?'':'selected'}>Réel</option><option value="1" ${p.virtual?'selected':''}>Virtuel</option></select><button class="alt" onclick="editCollab('${p.id}')">🤝 ${p.collab?'Modifier la collab':'Collaboration'}</button></td><td><button class="red" onclick="del('${p.id}')">Supprimer</button></td></tr>`).join('')}</table></div>`,
 box:()=>D.zoho?`<div id="nb">${notifBar()}</div><div class="mb" id="mb" data-v="list"><div id="mbf"></div><div id="mbl"></div><div id="mbr"><p class="mut" style="padding:14px">Choisis un message à gauche.</p></div></div>`:`<div class="card"><h2 style="margin-top:0">Boîte mail Zoho non connectée</h2><p>Ajoute ces variables dans Vercel (Settings → Environment Variables) puis redéploie : <b>ZOHO_CLIENT_ID</b>, <b>ZOHO_CLIENT_SECRET</b>, <b>ZOHO_REFRESH_TOKEN</b> (et <b>ZOHO_DC</b> si ton Zoho n'est pas en .eu).</p></div>`,
 mail:()=>`<div class="card form"><h2 style="margin-top:0">Envoyer un mail aux clients (Resend)</h2><div class="fgrid"><div><label>Destinataire</label><select id="mt"><option value="all">Tous les clients non désabonnés (${D.users.filter(u=>!u.banned&&!u.unsubscribed).length})</option>${D.users.filter(u=>!u.banned).map(u=>`<option value="${esc(u.email)}">${esc(u.name)} · ${esc(u.email)}${u.employee?' 👤 Employé DTK':''}${u.unsubscribed?' ⛔ Désabonné':''}</option>`).join('')}</select></div><div><label>Ou une autre adresse (facultatif)</label><input id="mo" type="email" placeholder="client@exemple.fr"></div></div><label>Objet</label><input id="ms"><label>Message</label>${tbar()}<div id="ed" class="ed" contenteditable="true" spellcheck="true"></div><p><button onclick="sendMail()">${isAdm()?'Envoyer le mail':'Envoyer pour validation'}</button></p><p class="mut">Chaque destinataire reçoit son propre mail. Maximum 100 destinataires par envoi. Les utilisateurs désabonnés sont exclus de l'envoi "Tous les clients".</p></div>`,
+stats:()=>{const R=statRows(),cats=[...new Set(R.map(r=>r[0]))];
+ return `<div class="card form"><div class="fgrid"><div><label>Période</label><select onchange="setSP(this.value)">${Object.entries(SPL).map(([k,l])=>`<option value="${k}" ${SP===k?'selected':''}>${l}</option>`).join('')}</select></div></div><p class="row"><button onclick="csvStats()">⬇️ Exporter ces statistiques (CSV)</button><button class="alt" onclick="csvClients()">⬇️ Clients et nombre de commandes (CSV)</button><button class="alt" onclick="csvOrders()">⬇️ Toutes les commandes (CSV)</button></p><p class="mut">Les commandes livrées que tu as supprimées définitivement ne sont plus comptées. Les comptes clients et le catalogue ne dépendent pas de la période.</p></div><div class="stg">${cats.map(c=>`<div class="card" style="padding:14px 16px"><b>${esc(c)}</b>${R.filter(r=>r[0]===c).map(r=>`<div style="display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line)"><span>${esc(r[1])}</span><b style="white-space:nowrap">${esc(r[2])}</b></div>`).join('')}</div>`).join('')}</div>`},
 mbx:()=>BX.length?`<div class="mb" id="xb" data-v="list"><div id="xf"></div><div id="xl"></div><div id="xr"><p class="mut" style="padding:14px">Choisis un message.</p></div></div>`:`<div class="card"><p>Aucune boîte mail pour ton compte : demande à l'administrateur de te créer une adresse (onglet Comptes).</p></div>`,
 services:()=>{const e=SVE||{perms:['orders'],approveMail:true,approveActions:true},dom=D.maildomain;
  return `<div class="card form"><h2 style="margin-top:0">${SVE?'Modifier le service « '+esc(SVE.name)+' »':'Nouveau service'}</h2>
@@ -271,6 +274,55 @@ window.up=async el=>{for(const f of el.files){try{imgs.push(await upOne(f))}catc
 window.upLogo=async el=>{const f=el.files[0];if(!f)return;try{clogo=await upOne(f);$('#pcv').innerHTML=`<img src="${esc(clogo)}" height="56" alt="">`}catch(e){note(e.message,1)}};
 window.sel=(id,approve)=>{const reason=approve?'':prompt('Motif du refus (envoyé au vendeur)');if(!approve&&reason===null)return;run(()=>api('admin/seller',{id,approve,reason}),approve?'Vendeur accepté : il peut terminer sa vérification Stripe':'Demande refusée')};
 window.dec=(id,approve)=>{let reason='';if(!approve){reason=prompt("Motif du refus (facultatif, envoyé à l'employé)");if(reason===null)return}else if(!confirm('Accepter et exécuter cette action maintenant ?'))return;run(()=>api('admin/request-decide',{id,approve,reason}),approve?'Action acceptée et exécutée, l\'employé est prévenu':'Demande refusée, l\'employé est prévenu')};
+/* ---- Statistiques (tous les nombres) ---- */
+let SP='all';
+const SPL={all:'Depuis le début',today:"Aujourd'hui",'7':'7 derniers jours','30':'30 derniers jours',month:'Ce mois-ci',year:'Cette année'};
+const pStart=p=>{const n=new Date();if(p==='today')return new Date(n.getFullYear(),n.getMonth(),n.getDate()).getTime();if(p==='7')return Date.now()-7*864e5;if(p==='30')return Date.now()-30*864e5;if(p==='month')return new Date(n.getFullYear(),n.getMonth(),1).getTime();if(p==='year')return new Date(n.getFullYear(),0,1).getTime();return 0};
+const statRows=()=>{
+ const t0=pStart(SP),inP=t=>!t0||(t||0)>=t0,R=[],add=(c,l,v)=>R.push([c,l,v]);
+ const O=D.orders.filter(o=>inP(o.date)),paid=O.filter(o=>o.paid),amt=o=>o.paidAmount!=null?o.paidAmount:(o.total||0);
+ const cl=D.users.filter(u=>!u.employee&&!u.isAdmin),by={};paid.forEach(o=>{by[o.userId]=(by[o.userId]||0)+1});
+ const rev=paid.reduce((a,o)=>a+amt(o),0),P=D.products,sl=D.users.filter(u=>u.seller),rq=RQ.filter(r=>inP(r.date));
+ add('Clients','Comptes clients (total)',cl.length);
+ add('Clients','Nouveaux comptes sur la période',cl.filter(u=>inP(u.created)).length);
+ add('Clients','Clients ayant payé au moins une commande',Object.keys(by).length);
+ add('Clients','Clients avec 2 commandes payées ou plus',Object.values(by).filter(n=>n>=2).length);
+ add('Clients','Membres DidjoTheSHOP Plus',cl.filter(u=>u.plus).length);
+ add('Clients','Désabonnés des mails',cl.filter(u=>u.unsubscribed).length);
+ add('Clients','Comptes bannis',cl.filter(u=>u.banned).length);
+ add('Commandes','Commandes (toutes)',O.length);
+ add('Commandes','Commandes payées',paid.length);
+ add('Commandes','Commandes non payées',O.length-paid.length);
+ ST.forEach(s=>add('Commandes','Statut : '+s,O.filter(o=>o.status===s).length));
+ add('Commandes','Commandes de membres Plus',O.filter(o=>o.plus).length);
+ add('Commandes','Livraisons en point relais',O.filter(o=>o.relay).length);
+ add('Commandes','Commandes avec article virtuel',O.filter(o=>(o.items||[]).some(i=>i.virtual)).length);
+ add('Ventes',"Chiffre d'affaires encaissé (€)",eu(rev));
+ add('Ventes','Panier moyen (€)',paid.length?eu(Math.round(rev/paid.length)):'0,00');
+ add('Ventes','Frais de livraison encaissés (€)',eu(paid.reduce((a,o)=>a+(o.shipping||0),0)));
+ add('Ventes','Articles vendus (quantité)',paid.reduce((a,o)=>a+(o.items||[]).reduce((b,i)=>b+i.qty,0),0));
+ const top={};paid.forEach(o=>(o.items||[]).forEach(i=>{const e=top[i.name]=top[i.name]||{q:0,r:0};e.q+=i.qty;e.r+=i.price*i.qty}));
+ Object.entries(top).sort((a,b)=>b[1].q-a[1].q).slice(0,5).forEach(([n,e],i)=>add('Ventes','Top '+(i+1)+' : '+n,e.q+' vendu(s) · '+eu(e.r)+' €'));
+ add('Catalogue','Articles en ligne',P.length);
+ add('Catalogue','Articles réels',P.filter(p=>!p.virtual).length);
+ add('Catalogue','Articles virtuels',P.filter(p=>p.virtual).length);
+ add('Catalogue','Articles en abonnement',P.filter(p=>p.sub).length);
+ add('Catalogue','Articles en collaboration',P.filter(p=>p.collab).length);
+ add('Catalogue','Articles de vendeurs',P.filter(p=>p.sellerId).length);
+ add('Vendeurs','Vendeurs acceptés',sl.filter(u=>u.seller.status==='approved').length);
+ add('Vendeurs','Demandes en attente',sl.filter(u=>u.seller.status==='pending').length);
+ add('Vendeurs','Demandes refusées',sl.filter(u=>u.seller.status==='rejected').length);
+ add('Équipe','Comptes employés',D.users.filter(u=>u.employee).length);
+ add('Équipe','Employés avec une adresse mail pro',D.users.filter(u=>u.employee&&u.address).length);
+ add('Équipe','Services',(D.services||[]).length);
+ add('Validations','Demandes en attente (actuellement)',RQ.filter(r=>r.status==='pending').length);
+ add('Validations','Demandes créées sur la période',rq.length);
+ add('Validations','Acceptées / refusées sur la période',rq.filter(r=>r.status==='approved').length+' / '+rq.filter(r=>r.status==='rejected').length);
+ add('Mails','Messages non lus dans les boîtes des services',unX());
+ return R};
+window.setSP=v=>{SP=v;draw()};
+window.csvStats=()=>{csvDl('statistiques',[['Catégorie','Indicateur','Valeur','Période'],...statRows().map(r=>[...r,SPL[SP]])]);note('Statistiques téléchargées')};
+
 /* ---- Exports CSV (ouvrables dans Excel / Google Sheets) ---- */
 const csvCell=v=>{let t=String(v??'').replace(/[\r\n]+/g,' / ');if(/^[=+\-@\t]/.test(t))t="'"+t;return '"'+t.replace(/"/g,'""')+'"'};
 const csvDl=(name,rows)=>{const txt='\ufeff'+rows.map(r=>r.map(csvCell).join(';')).join('\r\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([txt],{type:'text/csv;charset=utf-8'}));a.download=name+'-'+new Date().toISOString().slice(0,10)+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)};
