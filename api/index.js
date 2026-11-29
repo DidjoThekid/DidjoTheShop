@@ -547,7 +547,7 @@ async function main(req,res){
   /* ---------- Panel admin / employés ---------- */
   if(path==='admin/data'){
     const S=await svc(),ad=u=>{const sv=S.find(x=>x.id===u.service);return u.mailbox&&sv?u.mailbox+'@'+sv.sub+'.'+MD:''};
-    const ulist=(admin||can('bulkmail'))?users.map(u=>({id:u.id,name:u.name,email:u.email,banned:u.banned,employee:!!u.employee,plus:!!(u.plus&&u.plus.active),unsubscribed:!!u.unsubscribed,service:u.service||'',mailbox:u.mailbox||'',address:admin?ad(u):'',seller:u.seller?{status:u.seller.status,shop:u.seller.shop,type:u.seller.type,siret:admin?u.seller.siret:'',desc:admin?u.seller.desc:''}:null})):[];
+    const ulist=(admin||can('bulkmail'))?users.map(u=>({id:u.id,created:u.created||0,isAdmin:u.email===AEM,name:u.name,email:u.email,banned:u.banned,employee:!!u.employee,plus:!!(u.plus&&u.plus.active),unsubscribed:!!u.unsubscribed,service:u.service||'',mailbox:u.mailbox||'',address:admin?ad(u):'',seller:u.seller?{status:u.seller.status,shop:u.seller.shop,type:u.seller.type,siret:admin?u.seller.siret:'',desc:admin?u.seller.desc:''}:null})):[];
     return send(200,{role:admin?'admin':'employee',zoho:!!(E.ZOHO_CLIENT_ID&&E.ZOHO_REFRESH_TOKEN)&&can('contact'),perms:admin?Object.keys(PERMS):myP,svcName:my?my.name:'',maildomain:MD,services:admin?S:[],permList:admin?PERMS:{},products:can('products')?await rd('products',[]):[],orders:can('orders')?(await rd('orders',[])).reverse().map(o=>({...o,name:users.find(u=>u.id===o.userId)?.name||''})):[],users:ulist,shipping:(await rd('settings',{shipping:0})).shipping});
   }
 
