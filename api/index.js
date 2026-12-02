@@ -5,10 +5,20 @@ const E=process.env;
 const stripe=E.STRIPE_SECRET_KEY?new Stripe(E.STRIPE_SECRET_KEY):null;
 /* ---------- Stockage : base Neon (Postgres) ---------- */
 const sql=E.DATABASE_URL?neon(E.DATABASE_URL):null;
+const SCHEMA=[
+ 'CREATE TABLE IF NOT EXISTS kv (name text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())',
+ 'CREATE TABLE IF NOT EXISTS img (id text PRIMARY KEY, type text NOT NULL, data text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())',
+ 'CREATE TABLE IF NOT EXISTS audit (id bigserial PRIMARY KEY, t timestamptz NOT NULL DEFAULT now(), actor_id text, actor text, action text NOT NULL, detail text)',
+ 'CREATE TABLE IF NOT EXISTS backups (id bigserial PRIMARY KEY, t timestamptz NOT NULL DEFAULT now(), kind text, data jsonb NOT NULL)',
+ 'CREATE TABLE IF NOT EXISTS carts (user_id text PRIMARY KEY, items jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), reminded_at timestamptz)',
+ "CREATE TABLE IF NOT EXISTS reviews (id text PRIMARY KEY, product_id text NOT NULL, user_id text NOT NULL, name text, rating int NOT NULL, body text, status text NOT NULL DEFAULT 'pending', created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (product_id, user_id))",
+ 'CREATE TABLE IF NOT EXISTS notes (id bigserial PRIMARY KEY, kind text NOT NULL, target text NOT NULL, author text, body text NOT NULL, t timestamptz NOT NULL DEFAULT now())',
+ 'CREATE TABLE IF NOT EXISTS visits (day date NOT NULL, path text NOT NULL, views int NOT NULL DEFAULT 0, uniq int NOT NULL DEFAULT 0, PRIMARY KEY (day, path))'
+];
 let READY=null;
 const dbq=async(text,params=[])=>{
   if(!sql)throw new Error('DATABASE_URL manquant dans les variables Vercel (base Neon)');
-  if(!READY)READY=sql.query('CREATE TABLE IF NOT EXISTS kv (name text PRIMARY KEY, value jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())').then(()=>sql.query('CREATE TABLE IF NOT EXISTS img (id text PRIMARY KEY, type text NOT NULL, data text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())')).catch(e=>{READY=null;throw e});
+  if(!READY)READY=SCHEMA.reduce((p,q)=>p.then(()=>sql.query(q)),Promise.resolve()).catch(e=>{READY=null;throw e});
   await READY;return sql.query(text,params);
 };
 /* Cache mémoire de 15 s pour les données qui changent rarement */
@@ -29,7 +39,7 @@ const sign=s=>crypto.createHmac('sha256',E.SESSION_SECRET).update(s).digest('bas
 const hash=(pw,salt=crypto.randomBytes(16).toString('hex'))=>salt+':'+crypto.scryptSync(pw,salt,32).toString('hex');
 const ok=(pw,h)=>{const a=Buffer.from(hash(pw,h.split(':')[0])),b=Buffer.from(h);return a.length===b.length&&crypto.timingSafeEqual(a,b)};
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const mail=(to,subject,html)=>fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+E.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:E.MAIL_FROM,reply_to:E.MAIL_REPLY_TO,to,subject,html})}).then(async r=>{if(!r.ok)console.error('Resend',r.status,await r.text());return r.ok}).catch(e=>{console.error('Resend',e);return false});
+const mail=(to,subject,html,attachments)=>fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+E.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:E.MAIL_FROM,reply_to:E.MAIL_REPLY_TO,to,subject,html,...(attachments&&attachments.length?{attachments}:{})})}).then(async r=>{if(!r.ok)console.error('Resend',r.status,await r.text());return r.ok}).catch(e=>{console.error('Resend',e);return false});
 const uid=()=>crypto.randomBytes(6).toString('hex');
 
 /* ---------- Helpers partagés ---------- */
@@ -64,6 +74,17 @@ const upload=async b=>{
   return[200,{url:(E.SITE_URL||'https://didjotheshop.teamdtk.fr').replace(/\/$/,'')+'/api/img/'+id}];
 };
 
+/* ---------- Journal d'activité ---------- */
+const auditAdd=async(id,actor,action,detail)=>{try{await dbq('INSERT INTO audit(actor_id,actor,action,detail) VALUES($1,$2,$3,$4)',[String(id||''),String(actor||'système').slice(0,80),String(action||'').slice(0,80),String(detail||'').slice(0,500)])}catch(e){console.error('audit',e.message)}};
+const sumBody=o=>Object.entries(o||{}).filter(([k])=>!['html','data','value','password','code','payload'].includes(k)).map(([k,v])=>k+'='+String(v&&typeof v==='object'?JSON.stringify(v):v).slice(0,60)).join(' ').slice(0,300);
+const snapshot=async kind=>{
+  const r=await dbq('SELECT name,value FROM kv ORDER BY name');
+  const data=Object.fromEntries(r.filter(x=>!String(x.name).startsWith('settle-')).map(x=>[x.name,x.value]));
+  await dbq('INSERT INTO backups(kind,data) VALUES($1,$2::jsonb)',[kind,JSON.stringify(data)]);
+  await dbq('DELETE FROM backups WHERE id NOT IN (SELECT id FROM backups ORDER BY id DESC LIMIT 14)');
+  return Object.keys(data).length;
+};
+
 /* ---------- Factures ---------- */
 const eurc=c=>(c/100).toFixed(2).replace('.',',')+' €';
 const invoiceHtml=(o,users)=>{
@@ -89,11 +110,75 @@ ${disc?`<p style="text-align:right;margin:10px 0 0">Remise (code promotionnel) :
 };
 const invoicePage=(o,users)=>`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Facture ${esc(o.invoice.no)}</title><style>body{margin:0;padding:16px;background:#f9fafb;font-family:Arial,sans-serif}@media print{.np{display:none}body{background:#fff;padding:0}}</style></head><body><p class="np" style="text-align:center"><button onclick="print()" style="padding:10px 18px;font-size:15px">🖨️ Imprimer ou enregistrer en PDF</button></p><div style="display:flex;justify-content:center">${invoiceHtml(o,users)}</div></body></html>`;
 
+/* ---------- Facture PDF (sans dépendance) ---------- */
+const HW={' ':278,'!':278,'"':355,'#':556,'$':556,'%':889,'&':667,"'":191,'(':333,')':333,'*':389,'+':584,',':278,'-':333,'.':278,'/':278,':':278,';':278,'<':584,'=':584,'>':584,'?':556,'@':1015,A:667,B:667,C:722,D:722,E:667,F:611,G:778,H:722,I:278,J:500,K:667,L:556,M:833,N:722,O:778,P:667,Q:778,R:722,S:667,T:611,U:722,V:667,W:944,X:667,Y:667,Z:611,'[':278,'\\':278,']':278,'^':469,_:556,'`':333,a:556,b:556,c:500,d:556,e:556,f:278,g:556,h:556,i:222,j:222,k:500,l:222,m:833,n:556,o:556,p:556,q:556,r:333,s:500,t:278,u:556,v:500,w:722,x:500,y:500,z:500,'{':334,'|':260,'}':334,'~':584};
+const WIN={'€':0x80,'‚':0x82,'ƒ':0x83,'„':0x84,'…':0x85,'†':0x86,'‡':0x87,'ˆ':0x88,'‰':0x89,'Š':0x8A,'‹':0x8B,'Œ':0x8C,'Ž':0x8E,'‘':0x91,'’':0x92,'“':0x93,'”':0x94,'•':0x95,'–':0x96,'—':0x97,'˜':0x98,'™':0x99,'š':0x9A,'›':0x9B,'œ':0x9C,'ž':0x9E,'Ÿ':0x9F};
+const pdfEnc=s=>{let o='';for(const ch of String(s).replace(/[\u202f\u00a0]/g,' ').replace(/[\r\n\t]+/g,' ')){const c=ch.codePointAt(0);if(WIN[ch])o+=String.fromCharCode(WIN[ch]);else if(c>=32&&c<=126)o+=ch;else if(c>=0xA1&&c<=0xFF)o+=ch;else if(c===0x20)o+=' ';else o+='?'}return o};
+const pdfEsc=s=>s.replace(/[\\()]/g,m=>'\\'+m);
+const pdfW=(s,sz,bold)=>{let w=0;for(const ch of String(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'')){w+=/\d/.test(ch)?556:(HW[ch]||(ch==='€'?556:556))}return w*sz/1000*(bold?1.04:1)};
+const pdfWrap=(s,max,sz,bold)=>{const out=[];let cur='';for(const w of String(s).split(/\s+/).filter(Boolean)){const t=cur?cur+' '+w:w;if(pdfW(t,sz,bold)<=max||!cur)cur=t;else{out.push(cur);cur=w}}if(cur)out.push(cur);return out.length?out:['']};
+const invoicePdf=(o,users)=>{
+  const W=595.28,H=841.89,M=48,R=W-M;
+  const co=E.COMPANY_NAME||'DidjoTheSHOP';
+  const head=[E.COMPANY_ADDRESS,E.COMPANY_SIRET?'SIRET : '+E.COMPANY_SIRET:'',E.COMPANY_VAT?'N° de TVA : '+E.COMPANY_VAT:'','contact@teamdtk.fr'].filter(Boolean);
+  const note=E.INVOICE_VAT_NOTE||'TVA non applicable, art. 293 B du CGI';
+  const u=users.find(x=>x.id===o.userId)||{},b=o.billing||{},ad=b.address||{};
+  const bill=[b.name||u.name||'',o.email,ad.line1,ad.line2,[ad.postal_code,ad.city].filter(Boolean).join(' '),ad.country].filter(Boolean);
+  const dte=d=>new Date(d).toLocaleDateString('fr-FR');
+  const pages=[];let cur,y;
+  const gray='0.42 0.45 0.5 rg',black='0.08 0.13 0.2 rg';
+  const newPage=()=>{cur=[black];pages.push(cur);y=H-M};
+  const txt=(s,x,yy,sz,bold,right,col)=>{s=String(s);const w=pdfW(s,sz,bold);cur.push(`${col||black} BT /F${bold?2:1} ${sz} Tf ${(right?x-w:x).toFixed(2)} ${yy.toFixed(2)} Td (${pdfEsc(pdfEnc(s))}) Tj ET`)};
+  const rule=(yy,col)=>cur.push(`${col||'0.88 0.89 0.91'} RG 0.6 w ${M} ${yy.toFixed(2)} m ${R} ${yy.toFixed(2)} l S`);
+  const tableHead=()=>{cur.push(`0.95 0.95 0.96 rg ${M} ${(y-6).toFixed(2)} ${R-M} 20 re f`);txt('Désignation',M+6,y,9,true);txt('Qté',350,y,9,true,true);txt('Prix unitaire',445,y,9,true,true);txt('Total',R-6,y,9,true,true);y-=24};
+  newPage();
+  txt(co,M,y,18,true);txt('FACTURE',R,y,18,true,true);y-=16;
+  let yl=y;head.forEach(l=>{txt(l,M,yl,9,false,false,gray);yl-=12});
+  let yr=y;[`N° ${o.invoice.no}`,`Date : ${dte(o.invoice.date)}`,`Commande : ${o.id}`].forEach(l=>{txt(l,R,yr,10,false,true);yr-=14});
+  y=Math.min(yl,yr)-14;
+  txt('Facturé à',M,y,10,true);if(o.address)txt(o.relay?'Livraison en point relais':'Adresse de livraison',310,y,10,true);y-=14;
+  const dl=o.address?pdfWrap(String(o.address).replace(/^POINT RELAIS : /,''),R-310,9,false):[];
+  const n=Math.max(bill.length,dl.length);
+  for(let i=0;i<n;i++){if(bill[i])txt(bill[i],M,y,9);if(dl[i])txt(dl[i],310,y,9);y-=12}
+  y-=14;tableHead();
+  const eurp=c=>(c/100).toFixed(2).replace('.',',')+' €';
+  const rowsData=(o.items||[]).map(i=>{const sh=i.sellerId?((users.find(x=>x.id===i.sellerId)||{}).seller||{}).shop:'';return{d:i.name+(i.virtual?' (virtuel)':'')+(i.sub?' (abonnement mensuel)':'')+(sh?' - vendu par '+sh:''),q:String(i.qty),p:eurp(i.price),t:eurp(i.price*i.qty)}});
+  rowsData.push({d:'Livraison'+(o.relay?' (point relais)':''),q:'',p:'',t:o.shipping>0?eurp(o.shipping):(o.plus?'Offerte (Plus)':'Offerte')});
+  for(const r of rowsData){
+    const ls=pdfWrap(r.d,270,9,false),h=ls.length*12+8;
+    if(y-h<120){newPage();tableHead()}
+    ls.forEach((l,i)=>txt(l,M+6,y-i*12,9));txt(r.q,350,y,9,false,true);txt(r.p,445,y,9,false,true);txt(r.t,R-6,y,9,false,true);
+    y-=h-2;rule(y+8);y-=10;
+  }
+  const disc=o.paidAmount!=null&&o.paidAmount<o.total?o.total-o.paidAmount:0,paid=o.paidAmount!=null?o.paidAmount:o.total;
+  if(y<150)newPage();
+  y-=4;if(disc){txt('Remise (code promotionnel) : -'+eurp(disc),R-6,y,10,false,true);y-=16}
+  txt('Total payé : '+eurp(paid),R-6,y,13,true,true);y-=30;
+  pdfWrap(note,R-M,9,false).forEach(l=>{txt(l,M,y,9,false,false,gray);y-=12});
+  txt('Facture acquittée le '+dte(o.invoice.date)+' : paiement par carte bancaire via Stripe.',M,y,9,false,false,gray);
+  /* assemblage du fichier */
+  const parts=[Buffer.from('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n','latin1')],off=[];let len=parts[0].length;
+  const push=s=>{const bf=Buffer.isBuffer(s)?s:Buffer.from(s,'latin1');parts.push(bf);len+=bf.length};
+  const obj=(n,body)=>{off[n]=len;push(`${n} 0 obj\n${body}\nendobj\n`)};
+  const np=pages.length,kids=pages.map((_,i)=>`${5+i*2} 0 R`).join(' ');
+  obj(1,'<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2,`<< /Type /Pages /Kids [${kids}] /Count ${np} >>`);
+  obj(3,'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  obj(4,'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+  pages.forEach((c,i)=>{const pn=5+i*2,cn=pn+1,data=Buffer.from(c.join('\n'),'latin1');
+    obj(pn,`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cn} 0 R >>`);
+    off[cn]=len;push(`${cn} 0 obj\n<< /Length ${data.length} >>\nstream\n`);push(data);push('\nendstream\nendobj\n')});
+  const info=5+np*2;obj(info,`<< /Title (${pdfEsc(pdfEnc('Facture '+o.invoice.no))}) /Producer (DidjoTheSHOP) >>`);
+  const xr=len;let t=`xref\n0 ${info+1}\n0000000000 65535 f \n`;for(let i=1;i<=info;i++)t+=String(off[i]).padStart(10,'0')+' 00000 n \n';
+  push(t+`trailer\n<< /Size ${info+1} /Root 1 0 R /Info ${info} 0 R >>\nstartxref\n${xr}\n%%EOF\n`);
+  return Buffer.concat(parts);
+};
+
 /* ---------- Services (support, service client…) et boîtes mail Resend ---------- */
 const MD=(E.MAIL_DOMAIN||'teamdtk.fr').toLowerCase();
 const PERMS={orders:'Commandes : voir, changer le statut, ajouter le suivi',products:'Articles : ajouter, modifier, supprimer, collaborations',contact:'Boîte mail contact (Zoho)',bulkmail:'Envoyer des mails aux clients (onglet Envoi mail)',shipping:'Modifier les frais de livraison'};
 const LEGACY=['orders','products','contact','bulkmail','shipping'];
-const PERMP={'admin/product':'products','admin/upload':'products','admin/order':'orders','admin/mail-html':'bulkmail','admin/shipping':'shipping'};
+const PERMP={'admin/product':'products','admin/upload':'products','admin/order':'orders','admin/mail-html':'bulkmail','admin/shipping':'shipping','admin/reviews':'products','admin/review-decide':'products','admin/notes':'orders','admin/note-add':'orders'};
 const RESERVED=['www','mail','smtp','imap','pop','api','send','inbound','resend','ftp','admin','shop','autodiscover','didjotheshop','ns1','ns2'];
 const DEFSV=[
   {id:'support',name:'Support',sub:'support',alias:'support',perms:['orders','products','contact','bulkmail','shipping'],approveMail:true,approveActions:true}
@@ -154,12 +239,13 @@ const hotp=(secret,step)=>{const m=Buffer.alloc(8);m.writeBigUInt64BE(BigInt(ste
 const totpCheck=(secret,code,last=0)=>{if(!/^\d{6}$/.test(code))return 0;const now=Math.floor(Date.now()/3e4);for(let d=-1;d<=1;d++){const st=now+d;if(st>last&&hotp(secret,st)===code)return st}return 0};
 
 /* Actions d'employés qui doivent être validées par l'admin principal */
-const EMP_OK=['admin/data','admin/upload','admin/requests','admin/mail/','admin/mbx/','admin/product','admin/mail-html','admin/order','admin/shipping'];
+const EMP_OK=['admin/data','admin/upload','admin/requests','admin/mail/','admin/mbx/','admin/product','admin/mail-html','admin/order','admin/shipping','admin/reviews','admin/review-decide','admin/notes','admin/note-add'];
 const precheck=(p,b)=>{
   if(p==='admin/product'&&!b.del){if(!String(b.name||'').trim()||!(Number(b.price)>0))return 'Nom et prix requis';const c=collabOf(b.collab);if(c.err)return c.err}
   if(p==='admin/mail-html'&&(!String(b.subject||'').trim()||!text(clean(b.html))))return 'Objet et message requis';
   if(p==='admin/mail/send'&&(!addr(b.to)||!String(b.subject||'').trim()||!text(clean(b.html))))return 'Destinataire, objet et message requis';
   if(p==='admin/mail/delete'&&!(/^\d+$/.test(String(b.folder))&&/^\d+$/.test(String(b.id))))return 'Message invalide';
+  if(p==='admin/review-decide'&&!['approved','rejected'].includes(b.status))return 'Statut invalide';
   if(p==='admin/mbx/send'&&(!addr(b.to)||!String(b.subject||'').trim()||!text(clean(b.html))))return 'Destinataire, objet et message requis';
   return '';
 };
@@ -170,6 +256,7 @@ const labelOf=(p,b,nm)=>({
   'admin/mail/delete':'Suppression d\'un mail de la boîte Zoho',
   'admin/order':`Commande ${b.id} → ${b.status}${b.tracking?' (suivi '+String(b.tracking).slice(0,40)+')':''}`,
   'admin/shipping':`Frais de livraison → ${b.shipping} €`,
+  'admin/review-decide':`Avis ${b.status==='approved'?'accepté':'refusé'} (${String(b.id||'').slice(0,12)})`,
   'admin/mbx/send':`Mail depuis une boîte du service à ${addr(b.to)} : ${String(b.subject||'').slice(0,80)}`
 }[p]||p);
 
@@ -185,7 +272,11 @@ async function main(req,res){
     res.setHeader('Content-Type',r[0].type);res.setHeader('Cache-Control','public, max-age=31536000, immutable');res.setHeader('X-Content-Type-Options','nosniff');
     return res.status(200).end(Buffer.from(r[0].data,'base64'));
   }
-  const b=req.body||{},send=(c,o)=>res.status(c).json(o);
+  const b=req.body||{};
+  const send=(c,o)=>{
+    if(c<400&&req.method==='POST'&&path.startsWith('admin/')&&user&&path!=='admin/upload')return auditAdd(user.id,user.name,path,req._aud||sumBody(b)).then(()=>res.status(c).json(o));
+    return res.status(c).json(o);
+  };
   const SITE=(E.SITE_URL||'https://didjotheshop.teamdtk.fr').replace(/\/$/,''),origin=SITE,host=req.headers['x-forwarded-host']||req.headers.host;
   res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');
   if(req.method!=='GET'&&req.method!=='HEAD'){const o=req.headers.origin;if(o){let same=false;try{same=new URL(o).host===host}catch{}if(!same)return send(403,{error:'Origine refusée'})}}
@@ -196,10 +287,10 @@ async function main(req,res){
   const admin=!!user&&user.email===(E.ADMIN_EMAIL||'').toLowerCase();
   const emp=!!user&&!admin&&!!user.employee,staff=admin||emp;req._st=staff;
   const ip=String(req.headers['x-real-ip']||(req.headers['x-forwarded-for']||'').split(',')[0]||'?').trim();
-  const RLR={login:[15,6e5],register:[5,36e5],verify:[20,6e5],'set-password':[10,6e5],'email/change':[5,36e5],order:[30,6e5]};
+  const RLR={login:[15,6e5],register:[5,36e5],verify:[20,6e5],'set-password':[10,6e5],'email/change':[5,36e5],order:[30,6e5],'cart/save':[60,6e5],'review/add':[10,36e5]};
   if(RLR[path]&&limited(path+'|'+ip,RLR[path][0],RLR[path][1]))return send(429,{error:'Trop de requêtes : réessaie dans quelques minutes'});
   const start=u=>{const age=(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)?43200:2592000;const p=Buffer.from(JSON.stringify({id:u.id,exp:Date.now()+age*1000,v:u.sv||0})).toString('base64url');setCk(p+'.'+sign(p),age)};
-  const pub=u=>({name:u.name,email:u.email,admin:u.email===(E.ADMIN_EMAIL||'').toLowerCase(),totp:!!u.totp,address:u.address||'',employee:!!u.employee,unsubscribed:!!u.unsubscribed,seller:u.seller?{status:u.seller.status,shop:u.seller.shop}:null});
+  const pub=u=>({needs2fa:(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||!!u.employee)&&!u.totp,name:u.name,email:u.email,admin:u.email===(E.ADMIN_EMAIL||'').toLowerCase(),totp:!!u.totp,address:u.address||'',employee:!!u.employee,unsubscribed:!!u.unsubscribed,seller:u.seller?{status:u.seller.status,shop:u.seller.shop}:null});
   const issue=async u=>{
     if(u.code&&u.code.sent>Date.now()-3e4)return send(429,{error:'Attends 30 secondes avant de redemander un code'});
     const c=String(crypto.randomInt(0,1e6)).padStart(6,'0');
@@ -209,11 +300,27 @@ async function main(req,res){
   };
   const stripeCustomer=async u=>{if(!u.stripeId){const c=await stripe.customers.create({email:u.email,name:u.name,metadata:{userId:u.id}});u.stripeId=c.id;await wr('users',users)}return u.stripeId};
   /* Facture : numéro continu (FA-année-00001), envoyée une seule fois par mail au paiement */
+  /* Paiement confirmé : une seule fois même si le client ET le webhook Stripe arrivent en même temps */
+  const settle=async(oid,s)=>{
+    const claim=await dbq("INSERT INTO kv(name,value) VALUES($1,'{}'::jsonb) ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value, updated_at=now() WHERE kv.updated_at < now() - interval '2 minutes' RETURNING name",['settle-'+oid]);
+    if(!claim.length)return false;
+    const orders=await rd('orders',[]),o=orders.find(x=>x.id===oid);
+    if(!o||o.paid)return false;
+    o.paid=true;o.paidAmount=s.amount_total;
+    const cd=s.customer_details||{},ca=cd.address||null;
+    o.billing={name:String(cd.name||'').slice(0,120),address:ca?{line1:String(ca.line1||'').slice(0,120),line2:String(ca.line2||'').slice(0,120),postal_code:String(ca.postal_code||'').slice(0,20),city:String(ca.city||'').slice(0,80),country:String(ca.country||'').slice(0,40)}:null};
+    await payout(o).catch(e=>console.error('Payout',e.message));
+    try{const ps=await rd('products',[]);let ch=false;for(const i of o.items||[]){const p=ps.find(x=>x.id===i.id);if(p&&p.stock!=null){p.stock=Math.max(0,p.stock-i.qty);ch=true}}if(ch)await wr('products',ps)}catch(e){console.error('Stock',e.message)}
+    await dbq('DELETE FROM carts WHERE user_id=$1',[o.userId]).catch(()=>{});
+    await sendInvoice(o,orders);
+    return true;
+  };
   const sendInvoice=async(o,orders,again)=>{
     if(!o.invoice){const y=new Date().getFullYear(),c=await rd('invoice-counter',{year:y,n:0});if(c.year!==y){c.year=y;c.n=0}c.n++;await wr('invoice-counter',c);o.invoice={no:`FA-${y}-${String(c.n).padStart(5,'0')}`,date:Date.now()}}
     let sent=false;
     try{const name=(users.find(u=>u.id===o.userId)||{}).name||'';
-      sent=await mail(o.email,`Ta facture ${o.invoice.no} (commande ${o.id})`,`<div style="font-family:Arial,sans-serif;color:#142033"><p>Bonjour ${esc(name)}, merci pour ton paiement ! Voici ta facture${again?' (renvoyée à ta demande)':''}.</p>${invoiceHtml(o,users)}<p style="color:#6b7280;font-size:13px">Tu peux aussi la retrouver à tout moment dans ton compte : <a href="${origin}/#compte">Mon compte, Mes commandes</a>.</p></div>`)}
+      let att;try{att=[{filename:`Facture-${o.invoice.no}.pdf`,content:invoicePdf(o,users).toString('base64')}]}catch(e){console.error('PDF',e.message)}
+      sent=await mail(o.email,`Ta facture ${o.invoice.no} (commande ${o.id})`,`<div style="font-family:Arial,sans-serif;color:#142033"><p>Bonjour ${esc(name)}, merci pour ton paiement ! Voici ta facture${again?' (renvoyée à ta demande)':''}. Tu la trouves aussi en PDF en pièce jointe.</p>${invoiceHtml(o,users)}<p style="color:#6b7280;font-size:13px">Tu peux aussi la retrouver à tout moment dans ton compte : <a href="${origin}/#compte">Mon compte, Mes commandes</a>.</p></div>`,att)}
     catch(e){console.error('Facture',e.message)}
     o.invoiceSent=!!sent;await wr('orders',orders);return sent;
   };
@@ -256,6 +363,7 @@ async function main(req,res){
         const c=collabOf(b.collab);if(c.err)return[400,{error:c.err}];
         const p={...old,id:b.id||uid(),name:String(b.name||'').slice(0,80),desc:String(b.desc||'').slice(0,2000),price:Math.round(Number(b.price)*100)||0,image:imgs[0]||(okU(String(b.image||old.image||''))?String(b.image||old.image||''):''),images:imgs,sub:!!b.sub,virtual:b.virtual===undefined?!!old.virtual:!!b.virtual};
         if(!c.skip){if(c.v)p.collab=c.v;else delete p.collab}
+        if(b.stock!==undefined)p.stock=(b.stock===null||b.stock==='')?null:Math.max(0,Math.min(99999,parseInt(b.stock,10)||0));
         if(!p.name||p.price<=0)return[400,{error:'Nom et prix requis'}];
         const i=ps.findIndex(x=>x.id===p.id);i<0?ps.push(p):ps[i]=p;b.id=p.id}
       await wr('products',ps);return[200,{id:b.id}];
@@ -300,9 +408,14 @@ async function main(req,res){
       const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+E.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:bx.disp.replace(/[<>"\r\n]/g,'')+' <'+bx.address+'>',to:[to],reply_to:bx.address,subject,html:body,...(mid?{headers:{'In-Reply-To':mid,'References':mid}}:{})})});
       const j=await r.json().catch(()=>({}));
       if(!r.ok){console.error('Resend mbx',r.status,JSON.stringify(j));return[502,{error:"Resend a refusé l'envoi : "+(j.message||r.status)+" (le sous-domaine du service doit être vérifié dans Resend)"}]}
+      if(orig)orig.ticket={...(orig.ticket||{}),status:'pending'};
       dat.out.unshift({id:String(j.id||'OUT'+uid()),from:bx.address,name:bx.disp,to,subject,html:body.slice(0,50000),text:text(html).slice(0,5000),time:Date.now(),by:u.name});
       dat.out=dat.out.slice(0,150);await mbxWrite(bx.key,dat);
       return[200,{sent:true}];
+    },
+    'admin/review-decide':async b=>{
+      const r=await dbq('UPDATE reviews SET status=$2 WHERE id=$1 RETURNING id',[String(b.id||''),b.status==='approved'?'approved':'rejected']);
+      return r.length?[200,{}]:[404,{error:'Avis introuvable'}];
     },
     'admin/mail/delete':async b=>{
       const f=String(b.folder),id=String(b.id);
@@ -323,6 +436,59 @@ async function main(req,res){
   };
 
   /* Réception des mails (webhook Resend « email.received ») : on garde le contenu lu directement chez Resend */
+  /* Webhook Stripe : on relit la session chez Stripe (rien n'est cru sur parole), protégé par un secret dans l'adresse */
+  if(path==='stripe-webhook'){
+    if(req.method!=='POST')return send(405,{error:'Méthode refusée'});
+    const k=String(qs.get('k')||''),sec=String(E.STRIPE_WEBHOOK_KEY||'');
+    if(sec.length<16||k.length!==sec.length||!crypto.timingSafeEqual(Buffer.from(k),Buffer.from(sec)))return send(401,{error:'Non autorisé'});
+    if(!stripe)return send(500,{error:'Stripe non configuré'});
+    if(!b||!['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(b.type))return send(200,{ignored:true});
+    const sid=String(b.data&&b.data.object&&b.data.object.id||'');
+    if(!/^cs_\w+$/.test(sid))return send(400,{error:'Session invalide'});
+    const ss=await stripe.checkout.sessions.retrieve(sid),orders=await rd('orders',[]),o=orders.find(x=>x.sessionId===sid);
+    if(!o||ss.payment_status!=='paid'||ss.client_reference_id!==o.id)return send(200,{ignored:true});
+    if(!o.paid){if(await settle(o.id,ss))await auditAdd('','Stripe (webhook)','Paiement confirmé','Commande '+o.id)}
+    else if(o.invoice&&!o.invoiceSent)await sendInvoice(o,orders);
+    return send(200,{ok:true});
+  }
+
+  /* Tâche quotidienne (Vercel Cron) : sauvegarde, relance des paniers, nettoyage */
+  if(path==='cron'){
+    const want='Bearer '+String(E.CRON_SECRET||''),got=String(req.headers.authorization||'');
+    if(!E.CRON_SECRET||got.length!==want.length||!crypto.timingSafeEqual(Buffer.from(got),Buffer.from(want)))return send(401,{error:'Non autorisé'});
+    const out={};
+    try{out.backup=await snapshot('automatique')}catch(e){out.backupError=e.message}
+    try{
+      const flags=await rd('flags',{});let sent=0;
+      if(flags.cartReminders){
+        const due=await dbq("SELECT user_id,items FROM carts WHERE reminded_at IS NULL AND updated_at < now() - interval '24 hours' AND updated_at > now() - interval '7 days' LIMIT 100"),prods=await rd('products',[]);
+        for(const c of due){
+          const u=users.find(x=>x.id===c.user_id);let items=c.items;if(typeof items==='string'){try{items=JSON.parse(items)}catch{items=[]}}
+          const lines=(items||[]).map(i=>{const p=prods.find(x=>x.id===i.id);return p&&(p.stock==null||p.stock>0)?`<li>${esc(p.name)} × ${i.qty} · ${eurc(p.price*i.qty)}</li>`:''}).filter(Boolean);
+          await dbq('UPDATE carts SET reminded_at=now() WHERE user_id=$1',[c.user_id]);
+          if(!u||u.banned||u.unsubscribed||!lines.length)continue;
+          if(await mail(u.email,"Ton panier DidjoTheSHOP t'attend",`<div style="font-family:Arial,sans-serif;color:#142033"><p>Bonjour ${esc(u.name)}, tu as laissé des articles dans ton panier :</p><ul>${lines.join('')}</ul><p><a href="${origin}/#panier">Retrouver mon panier</a></p><p style="color:#6b7280;font-size:12px">Tu ne veux plus recevoir ces e-mails ? Décoche les e-mails de la boutique dans Mon compte, Préférences e-mail.</p></div>`))sent++;
+        }
+      }
+      out.cartReminders=sent;
+    }catch(e){out.cartError=e.message}
+    try{
+      await dbq("DELETE FROM audit WHERE t < now() - interval '365 days'");await dbq('DELETE FROM visits WHERE day < CURRENT_DATE - 760');
+      await dbq("DELETE FROM carts WHERE updated_at < now() - interval '30 days'");await dbq("DELETE FROM kv WHERE name LIKE 'settle-%' AND updated_at < now() - interval '1 day'");
+    }catch(e){out.cleanError=e.message}
+    await auditAdd('','Tâche automatique','Sauvegarde et nettoyage quotidiens',JSON.stringify(out).slice(0,300));
+    return send(200,out);
+  }
+
+  /* Compteur de visites : aucun cookie, aucune IP stockée, « Ne pas suivre » respecté */
+  if(path==='hit'){
+    const p0=String(b&&b.p||'').slice(0,60);
+    const okp=/^\/(p\/[\w-]{4,40})?$/.test(p0)||['/contact','/login','/signup','/seller','/#panier','/#compte','/#plus'].includes(p0);
+    if(req.method!=='POST'||!okp||req.headers.dnt==='1'||limited('hit|'+ip,120,6e5))return res.status(204).end();
+    await dbq("INSERT INTO visits(day,path,views,uniq) VALUES (CURRENT_DATE,'*',1,$1::int),(CURRENT_DATE,$2,1,0) ON CONFLICT (day,path) DO UPDATE SET views=visits.views+1, uniq=visits.uniq+EXCLUDED.uniq",[b.u?1:0,p0]);
+    return res.status(204).end();
+  }
+
   if(path==='inbound'){
     if(req.method!=='POST')return send(405,{error:'Méthode refusée'});
     const k=String(qs.get('k')||''),sec=String(E.INBOUND_SECRET||'');
@@ -334,7 +500,7 @@ async function main(req,res){
     if(!r.ok){console.error('Resend receiving',r.status,await r.text().catch(()=>''));return send(502,{error:'Lecture du mail impossible'})}
     const d=await r.json(),S=await svc();
     const tos=[...new Set([...(d.to||[]),...(d.cc||[]),...(d.received_for||[])].map(x=>addr(x).toLowerCase()).filter(Boolean))];
-    const msg={id,mid:String(d.message_id||'').slice(0,200),from:addr(d.from),name:fromName(d.from),to:tos.join(', ').slice(0,300),subject:String(d.subject||'(sans objet)').slice(0,200),text:String(d.text||'').slice(0,40000),html:String(d.html||'').slice(0,50000),time:Date.parse(d.created_at)||Date.now(),unread:true,att:(d.attachments||[]).filter(a=>a.content_disposition!=='inline').map(a=>String(a.filename||'fichier').slice(0,80)).slice(0,10)};
+    const msg={id,mid:String(d.message_id||'').slice(0,200),from:addr(d.from),name:fromName(d.from),to:tos.join(', ').slice(0,300),subject:String(d.subject||'(sans objet)').slice(0,200),text:String(d.text||'').slice(0,40000),html:String(d.html||'').slice(0,50000),time:Date.parse(d.created_at)||Date.now(),ticket:{status:'new'},unread:true,att:(d.attachments||[]).filter(a=>a.content_disposition!=='inline').map(a=>String(a.filename||'fichier').slice(0,80)).slice(0,10)};
     const done=new Set();
     for(const a of tos){
       const [local,dom]=a.split('@'),s=S.find(x=>dom===x.sub+'.'+MD);if(!s)continue;
@@ -358,6 +524,7 @@ async function main(req,res){
   const can=p=>admin||(!!myP&&myP.includes(p));
   if(path.startsWith('admin/')){
     if(!staff)return send(403,{error:'Accès refusé'});
+    if(!user.totp)return send(403,{error:"2FA obligatoire : active l'application d'authentification (authentification en 2 étapes) dans ton compte, puis reviens ici.",need2fa:true});
     if(emp&&!EMP_OK.some(x=>path===x||(x.endsWith('/')&&path.startsWith(x))))return send(403,{error:"Action réservée à l'administrateur principal"});
     const need=PERMP[path]||(path.startsWith('admin/mail/')?'contact':'');
     if(need&&!can(need))return send(403,{error:"Ton service n'a pas accès à cette fonction"});
@@ -372,12 +539,20 @@ async function main(req,res){
       let nm='';if(path==='admin/product'&&b.id)nm=((await rd('products',[])).find(x=>x.id===b.id)||{}).name||'';
       const rs=await rd('requests',[]);
       const r={id:'RQ'+uid().toUpperCase(),by:user.id,byName:user.name,byEmail:user.email,path,label:labelOf(path,pl,nm),payload:pl,status:'pending',date:Date.now()};
-      rs.push(r);await wr('requests',rs.slice(-300));
+      rs.push(r);await wr('requests',rs.slice(-300));req._aud='DEMANDE créée : '+r.label;
       await mail(E.ADMIN_EMAIL,'Validation requise : '+r.label,`<p><b>${esc(user.name)}</b> (${esc(user.email)}) demande :</p><p><b>${esc(r.label)}</b></p><p><a href="${origin}/admin#validations">Accepter ou refuser dans le panel admin</a></p>`);
       return send(200,{pending:true,id:r.id});
     }
   }
 
+  if(path==='reviews'){
+    const pid=String(qs.get('product')||'');if(!/^[\w-]{4,40}$/.test(pid))return send(400,{error:'Article invalide'});
+    const agg=await dbq("SELECT count(*)::int AS n, avg(rating)::float AS avg FROM reviews WHERE product_id=$1 AND status='approved'",[pid]);
+    const list=await dbq("SELECT name,rating,body,created_at::text AS created_at FROM reviews WHERE product_id=$1 AND status='approved' ORDER BY created_at DESC LIMIT 50",[pid]);
+    let can=false,mine=null;
+    if(user){const my=await dbq('SELECT status FROM reviews WHERE product_id=$1 AND user_id=$2',[pid,user.id]);mine=my.length?my[0].status:null;if(!mine)can=(await rd('orders',[])).some(o=>o.userId===user.id&&o.paid&&(o.items||[]).some(i=>i.id===pid))}
+    return send(200,{count:agg[0]?agg[0].n:0,avg:agg[0]&&agg[0].avg?Math.round(agg[0].avg*10)/10:0,list,can,mine});
+  }
   if(path==='products')return send(200,{products:(await rd('products',[])).map(pubP).sort((a,b)=>!!b.collab-!!a.collab),shipping:(await rd('settings',{shipping:0})).shipping});
   if(path==='me')return send(200,user?pub(user):null);
   if(path==='logout'){setCk('',0);return send(200,{})}
@@ -410,12 +585,12 @@ async function main(req,res){
     if(u&&!u.banned&&u.totp&&u.pend&&u.pend.exp>Date.now()){
       const st=totpCheck(u.totp.secret,code,u.totp.last||0);
       if(!st){u.pend.tries++;if(u.pend.tries>=5)delete u.pend;await wr('users',users);return send(400,{error:'Code incorrect'})}
-      u.totp.last=st;delete u.pend;u.verified=true;await wr('users',users);start(u);return send(200,pub(u));
+      u.totp.last=st;delete u.pend;u.verified=true;await wr('users',users);start(u);if(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)await auditAdd(u.id,u.name,'Connexion','2FA');return send(200,pub(u));
     }
     if(!u||u.banned||!u.code||u.code.exp<Date.now())return send(400,{error:'Code expiré : reconnecte-toi pour en recevoir un nouveau'});
     const g=sign('c'+u.id+code);
     if(!crypto.timingSafeEqual(Buffer.from(g),Buffer.from(u.code.h))){u.code.tries++;if(u.code.tries>=5)delete u.code;await wr('users',users);return send(400,{error:'Code incorrect'})}
-    delete u.code;delete u.pend;u.verified=true;await wr('users',users);start(u);return send(200,pub(u));
+    delete u.code;delete u.pend;u.verified=true;await wr('users',users);start(u);if(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)await auditAdd(u.id,u.name,'Connexion','code par mail');return send(200,pub(u));
   }
   if(path==='employees')return send(200,users.filter(u=>u.employee&&!u.banned).map(u=>({name:u.name,email:u.email})));
   if(path==='product'){const id=qs.get('id');const p=(await rd('products',[])).find(x=>x.id===id);if(!p)return send(404,{error:'Article introuvable'});const s=p.sellerId&&users.find(u=>u.id===p.sellerId);return send(200,{...pubP(p),seller:s&&s.seller?s.seller.shop:''})}
@@ -427,6 +602,22 @@ async function main(req,res){
   }
   if(!user)return send(401,{error:'Connecte-toi pour continuer'});
 
+  if(path==='cart/save'){
+    const items=(Array.isArray(b.items)?b.items:[]).slice(0,40).map(i=>({id:String(i.id||'').slice(0,40),qty:Math.min(99,Math.max(1,i.qty|0))})).filter(i=>i.id);
+    if(!items.length)await dbq('DELETE FROM carts WHERE user_id=$1',[user.id]);
+    else await dbq('INSERT INTO carts(user_id,items,updated_at,reminded_at) VALUES($1,$2::jsonb,now(),NULL) ON CONFLICT (user_id) DO UPDATE SET items=EXCLUDED.items, updated_at=now(), reminded_at=NULL',[user.id,JSON.stringify(items)]);
+    return send(200,{});
+  }
+  if(path==='review/add'){
+    const pid=String(b.productId||''),rating=parseInt(b.rating,10),body=String(b.text||'').trim().slice(0,800);
+    if(!/^[\w-]{4,40}$/.test(pid)||!(rating>=1&&rating<=5)||body.length<5)return send(400,{error:'Note de 1 à 5 et avis de 5 caractères minimum'});
+    if(!(await rd('orders',[])).some(o=>o.userId===user.id&&o.paid&&(o.items||[]).some(i=>i.id===pid)))return send(403,{error:'Seuls les clients ayant acheté cet article peuvent laisser un avis'});
+    const nm=String(user.name||'Client').trim().split(/\s+/),display=(nm[0]+(nm[1]?' '+nm[1][0].toUpperCase()+'.':'')).slice(0,40);
+    const r=await dbq('INSERT INTO reviews(id,product_id,user_id,name,rating,body) VALUES($1,$2,$3,$4,$5::int,$6) ON CONFLICT (product_id,user_id) DO NOTHING RETURNING id',[uid()+uid(),pid,user.id,display,rating,body]);
+    if(!r.length)return send(409,{error:'Tu as déjà donné ton avis sur cet article'});
+    mail(E.ADMIN_EMAIL,'Nouvel avis à modérer',`<p>${esc(display)} a laissé un avis ${rating}/5. Modère-le dans le panel admin, onglet Avis.</p>`);
+    return send(200,{});
+  }
   const pwCheck=async pw=>{
     if(user.lock>Date.now())return 'Trop de tentatives : réessaie dans quelques minutes';
     if(user.hash&&ok(String(pw||''),user.hash)){user.fails=0;return ''}
@@ -501,6 +692,7 @@ async function main(req,res){
   if(path==='invoice'){
     const o=(await rd('orders',[])).find(x=>x.id===String(qs.get('id')||'')&&(admin||x.userId===user.id));
     if(!o||!o.paid||!o.invoice)return send(404,{error:'Facture introuvable'});
+    if(qs.get('pdf')==='1'){res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition','attachment; filename="Facture-'+o.invoice.no+'.pdf"');return res.status(200).end(invoicePdf(o,users))}
     res.setHeader('Content-Type','text/html; charset=utf-8');res.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src https: data:");
     return res.status(200).end(invoicePage(o,users));
   }
@@ -508,6 +700,8 @@ async function main(req,res){
   if(path==='order'){
     const prods=await rd('products',[]),{shipping}=await rd('settings',{shipping:0});
     const items=(b.items||[]).map(i=>{const p=prods.find(x=>x.id===i.id);return p&&{id:p.id,name:p.name,price:p.price,sub:!!p.sub,virtual:!!p.virtual,sellerId:p.sellerId||'',qty:Math.min(99,Math.max(1,i.qty|0))}}).filter(Boolean);
+    const lack=(b.items||[]).map(i=>{const p=prods.find(x=>x.id===i.id);return p&&p.stock!=null&&Math.min(99,Math.max(1,i.qty|0))>p.stock?p:null}).find(Boolean);
+    if(lack)return send(400,{error:lack.stock>0?`Stock insuffisant pour « ${lack.name} » : il en reste ${lack.stock}`:`« ${lack.name} » est épuisé`});
     const hasReal=items.some(i=>!i.virtual),hasVirt=items.some(i=>i.virtual);
     const plus=await plusRefresh(user),relay=plus&&hasReal&&b.mode==='relay',ship=hasReal&&!plus?shipping:0;
     if(!items.length||(hasReal&&!relay&&String(b.address||'').trim().length<10))return send(400,{error:'Panier vide ou adresse incomplète'});
@@ -540,7 +734,7 @@ async function main(req,res){
     if(o.paid){if(!o.transferred&&o.sessionId){await payout(o).catch(e=>console.error('Payout',e.message));await wr('orders',orders)}if(o.invoice&&!o.invoiceSent)await sendInvoice(o,orders);return send(200,{paid:true})}
     if(path==='pay')return send(200,{url:await checkout(o,orders)});
     const s=o.sessionId?await stripe.checkout.sessions.retrieve(o.sessionId):null;
-    if(s&&s.payment_status==='paid'&&s.client_reference_id===o.id){o.paid=true;o.paidAmount=s.amount_total;const cd=s.customer_details||{},ca=cd.address||null;o.billing={name:String(cd.name||'').slice(0,120),address:ca?{line1:String(ca.line1||'').slice(0,120),line2:String(ca.line2||'').slice(0,120),postal_code:String(ca.postal_code||'').slice(0,20),city:String(ca.city||'').slice(0,80),country:String(ca.country||'').slice(0,40)}:null};await payout(o).catch(e=>console.error('Payout',e.message));await sendInvoice(o,orders);return send(200,{paid:true})}
+    if(s&&s.payment_status==='paid'&&s.client_reference_id===o.id){await settle(o.id,s);return send(200,{paid:true})}
     return send(200,{paid:false});
   }
 
@@ -548,7 +742,8 @@ async function main(req,res){
   if(path==='admin/data'){
     const S=await svc(),ad=u=>{const sv=S.find(x=>x.id===u.service);return u.mailbox&&sv?u.mailbox+'@'+sv.sub+'.'+MD:''};
     const ulist=(admin||can('bulkmail'))?users.map(u=>({id:u.id,created:u.created||0,isAdmin:u.email===AEM,name:u.name,email:u.email,banned:u.banned,employee:!!u.employee,plus:!!(u.plus&&u.plus.active),unsubscribed:!!u.unsubscribed,service:u.service||'',mailbox:u.mailbox||'',address:admin?ad(u):'',seller:u.seller?{status:u.seller.status,shop:u.seller.shop,type:u.seller.type,siret:admin?u.seller.siret:'',desc:admin?u.seller.desc:''}:null})):[];
-    return send(200,{role:admin?'admin':'employee',zoho:!!(E.ZOHO_CLIENT_ID&&E.ZOHO_REFRESH_TOKEN)&&can('contact'),perms:admin?Object.keys(PERMS):myP,svcName:my?my.name:'',maildomain:MD,services:admin?S:[],permList:admin?PERMS:{},products:can('products')?await rd('products',[]):[],orders:can('orders')?(await rd('orders',[])).reverse().map(o=>({...o,name:users.find(u=>u.id===o.userId)?.name||''})):[],users:ulist,shipping:(await rd('settings',{shipping:0})).shipping});
+    let noteCounts={order:{},user:{}};if(can('orders')){try{for(const r of await dbq('SELECT kind,target,count(*)::int AS n FROM notes GROUP BY kind,target'))(noteCounts[r.kind]||(noteCounts[r.kind]={}))[r.target]=r.n}catch(e){}}
+    return send(200,{noteCounts,flags:admin?await rd('flags',{}):{},role:admin?'admin':'employee',zoho:!!(E.ZOHO_CLIENT_ID&&E.ZOHO_REFRESH_TOKEN)&&can('contact'),perms:admin?Object.keys(PERMS):myP,svcName:my?my.name:'',maildomain:MD,services:admin?S:[],permList:admin?PERMS:{},products:can('products')?await rd('products',[]):[],orders:can('orders')?(await rd('orders',[])).reverse().map(o=>({...o,name:users.find(u=>u.id===o.userId)?.name||''})):[],users:ulist,shipping:(await rd('settings',{shipping:0})).shipping});
   }
 
   if(path==='admin/requests'){
@@ -565,11 +760,70 @@ async function main(req,res){
       catch(e){return send(500,{error:"L'action n'a pas pu être exécutée : "+e.message+' (la demande reste en attente)'})}
       r.status='approved';
     }else{r.status='rejected';r.reason=String(b.reason||'').slice(0,300)}
-    r.done=Date.now();await wr('requests',rs);
+    r.done=Date.now();await wr('requests',rs);req._aud=(r.status==='approved'?'ACCEPTÉE':'REFUSÉE')+' : '+r.label+' (demandé par '+r.byName+')';
     if(who)await mail(who.email,r.status==='approved'?'Demande acceptée':'Demande refusée',`<p>${r.status==='approved'?'Ta demande a été <b>acceptée</b> et exécutée':'Ta demande a été <b>refusée</b>'} :</p><p><b>${esc(r.label)}</b></p>${r.reason?`<p>Motif : ${esc(r.reason)}</p>`:''}`);
     return send(200,{});
   }
 
+  const NOADM=()=>send(403,{error:"Action réservée à l'administrateur principal"});
+  if(path==='admin/audit'){
+    if(!admin)return NOADM();
+    const lim=Math.max(1,Math.min(1000,parseInt(qs.get('limit'),10)||300));
+    return send(200,await dbq('SELECT id,t::text AS t,actor,action,detail FROM audit ORDER BY id DESC LIMIT '+lim));
+  }
+  if(path==='admin/backups'){if(!admin)return NOADM();return send(200,await dbq('SELECT id,t::text AS t,kind,length(data::text) AS size FROM backups ORDER BY id DESC LIMIT 30'))}
+  if(path==='admin/backup-now'){if(!admin)return NOADM();return send(200,{keys:await snapshot('manuelle')})}
+  if(path==='admin/backup-get'){
+    if(!admin)return NOADM();const id=String(qs.get('id')||'');if(!/^\d+$/.test(id))return send(400,{error:'Identifiant invalide'});
+    const r=await dbq('SELECT t::text AS t,data FROM backups WHERE id=$1::bigint',[id]);if(!r.length)return send(404,{error:'Sauvegarde introuvable'});
+    let d=r[0].data;if(typeof d==='string')d=JSON.parse(d);return send(200,{date:Date.parse(r[0].t)||Date.now(),data:d});
+  }
+  if(path==='admin/flags'){
+    if(!admin)return NOADM();
+    if(req.method==='POST'){const f=await rd('flags',{});if(b.cartReminders!==undefined)f.cartReminders=!!b.cartReminders;await wr('flags',f);return send(200,f)}
+    return send(200,await rd('flags',{}));
+  }
+  if(path==='admin/promos'){
+    if(!admin)return NOADM();if(!stripe)return send(500,{error:'STRIPE_SECRET_KEY manquant'});
+    const l=await stripe.promotionCodes.list({limit:100}),mine=await rd('promos',{});
+    return send(200,l.data.map(x=>({id:x.id,code:x.code,active:x.active,used:x.times_redeemed||0,max:x.max_redemptions||0,exp:x.expires_at?x.expires_at*1000:0,info:mine[x.id]||null})));
+  }
+  if(path==='admin/promo-create'){
+    if(!admin)return NOADM();if(!stripe)return send(500,{error:'STRIPE_SECRET_KEY manquant'});
+    const code=String(b.code||'').trim().toUpperCase(),type=b.type==='amount'?'amount':'percent',val=Number(b.value);
+    if(!/^[A-Z0-9_-]{3,20}$/.test(code))return send(400,{error:'Code : 3 à 20 caractères (lettres, chiffres, - ou _)'});
+    if(type==='percent'?!(val>=1&&val<=100):!(val>0&&val<=10000))return send(400,{error:type==='percent'?'Pourcentage entre 1 et 100':'Montant en euros invalide'});
+    const max=Math.max(0,parseInt(b.max,10)||0),exp=b.expires?Math.floor(Date.parse(b.expires+'T23:59:59')/1000):0;
+    if(b.expires&&!(exp>Date.now()/1000))return send(400,{error:"Date d'expiration invalide ou déjà passée"});
+    const cp=await stripe.coupons.create(type==='percent'?{percent_off:val,duration:'once',name:code}:{amount_off:Math.round(val*100),currency:'eur',duration:'once',name:code});
+    const base={code,active:true,...(max?{max_redemptions:max}:{}),...(exp?{expires_at:exp}:{}),...(b.first?{restrictions:{first_time_transaction:true}}:{})};
+    let pc;try{pc=await stripe.promotionCodes.create({...base,promotion:{type:'coupon',coupon:cp.id}})}catch(e1){try{pc=await stripe.promotionCodes.create({...base,coupon:cp.id})}catch(e2){return send(502,{error:'Stripe a refusé le code : '+(e2.message||e1.message)})}}
+    const mine=await rd('promos',{});mine[pc.id]={code,type,value:val,first:!!b.first,created:Date.now()};await wr('promos',mine);
+    return send(200,{id:pc.id});
+  }
+  if(path==='admin/promo-toggle'){
+    if(!admin)return NOADM();if(!stripe)return send(500,{error:'STRIPE_SECRET_KEY manquant'});
+    if(!/^promo_\w+$/.test(String(b.id||'')))return send(400,{error:'Code invalide'});
+    await stripe.promotionCodes.update(String(b.id),{active:!!b.active});return send(200,{});
+  }
+  if(path==='admin/reviews'){
+    const st=['pending','approved','rejected'].includes(qs.get('status'))?qs.get('status'):'pending';
+    return send(200,await dbq('SELECT id,product_id,name,rating,body,status,created_at::text AS created_at FROM reviews WHERE status=$1 ORDER BY created_at DESC LIMIT 100',[st]));
+  }
+  if(path==='admin/notes'||path==='admin/note-add'||path==='admin/note-del'){
+    if(path==='admin/note-del'){if(!admin)return NOADM();await dbq('DELETE FROM notes WHERE id=$1::bigint',[String(/^\d+$/.test(String(b.id))?b.id:0)]);return send(200,{})}
+    const kind=String((path==='admin/notes'?qs.get('kind'):b.kind)||''),target=String((path==='admin/notes'?qs.get('target'):b.target)||'');
+    if(!['order','user'].includes(kind)||!/^[\w-]{1,40}$/.test(target))return send(400,{error:'Note invalide'});
+    if(path==='admin/notes')return send(200,await dbq('SELECT id,author,body,t::text AS t FROM notes WHERE kind=$1 AND target=$2 ORDER BY id DESC LIMIT 100',[kind,target]));
+    const body=String(b.text||'').trim().slice(0,1000);if(!body)return send(400,{error:'Écris une note'});
+    await dbq('INSERT INTO notes(kind,target,author,body) VALUES($1,$2,$3,$4)',[kind,target,user.name,body]);return send(200,{});
+  }
+  if(path==='admin/visits'){
+    if(!admin)return NOADM();
+    const from=/^\d{4}-\d{2}-\d{2}$/.test(String(qs.get('from')||''))?qs.get('from'):'1970-01-01',days={},pages={};
+    for(const x of await dbq('SELECT day::text AS day, path, views, uniq FROM visits WHERE day >= $1::date ORDER BY day',[from])){if(x.path==='*')days[x.day]={day:x.day,views:x.views,uniq:x.uniq};else pages[x.path]=(pages[x.path]||0)+x.views}
+    return send(200,{days:Object.values(days),pages:Object.entries(pages).sort((a,c)=>c[1]-a[1]).slice(0,15).map(([path,views])=>({path,views}))});
+  }
   if(path==='admin/service-save'){
     if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
     const S=await svc(),name=String(b.name||'').trim().slice(0,40),sub=String(b.sub||'').trim().toLowerCase(),alias=String(b.alias||sub).trim().toLowerCase();
@@ -592,22 +846,29 @@ async function main(req,res){
 
   /* Boîtes mail Resend des services et des comptes */
   if(path==='admin/mbx/boxes'){
-    const S=await svc(),out=[],cnt=async k=>(await mbxRead(k)).in.filter(m=>m.unread&&!m.del).length;
-    const me=await boxOf(user,'me');if(me)out.push({key:'me',label:'Ma boîte',address:me.address,unread:await cnt(me.key)});
+    const S=await svc(),out=[],stat=async k=>{const l=(await mbxRead(k)).in.filter(m=>!m.del);return{unread:l.filter(m=>m.unread).length,open:l.filter(m=>((m.ticket&&m.ticket.status)||'new')!=='resolved').length}};
+    const me=await boxOf(user,'me');if(me)out.push({key:'me',label:'Ma boîte',address:me.address,...await stat(me.key)});
     if(admin){
-      for(const sv of S){const bx=await boxOf(user,'svc:'+sv.id);out.push({key:bx.key,label:'Service '+sv.name+' (partagée)',address:bx.address,unread:await cnt(bx.key)})}
+      for(const sv of S){const bx=await boxOf(user,'svc:'+sv.id);out.push({key:bx.key,label:'Service '+sv.name+' (partagée)',address:bx.address,...await stat(bx.key)})}
       for(const u of users.filter(x=>x.mailbox&&x.service&&!x.banned)){const bx=await boxOf(user,'user:'+u.id);if(bx)out.push({key:bx.key,label:u.name+' · '+((S.find(x=>x.id===u.service)||{}).name||''),address:bx.address,unread:0})}
     }else{
       const sv=S.find(x=>x.id===user.service);
-      if(sv){const bx=await boxOf(user,'svc:'+sv.id);out.push({key:bx.key,label:'Boîte du service '+sv.name,address:bx.address,unread:await cnt(bx.key)})}
+      if(sv){const bx=await boxOf(user,'svc:'+sv.id);out.push({key:bx.key,label:'Boîte du service '+sv.name,address:bx.address,...await stat(bx.key)})}
     }
     return send(200,out);
+  }
+  if(path==='admin/mbx/ticket'){
+    const bx=await boxOf(user,String(b.box||'me'));if(!bx)return send(403,{error:'Boîte mail inaccessible'});
+    const d=await mbxRead(bx.key),m=d.in.find(x=>x.id===String(b.id)&&!x.del);if(!m)return send(404,{error:'Message introuvable'});
+    if(b.status!==undefined){if(!['new','open','pending','resolved'].includes(b.status))return send(400,{error:'Statut invalide'});m.ticket={...(m.ticket||{}),status:b.status}}
+    if(b.assignee!==undefined)m.ticket={...(m.ticket||{}),assignee:b.assignee==='me'?user.id:'',assigneeName:b.assignee==='me'?user.name:''};
+    await mbxWrite(bx.key,d);return send(200,{});
   }
   if(path==='admin/mbx/list'||path==='admin/mbx/read'||path==='admin/mbx/delete'){
     const bx=await boxOf(user,String((path==='admin/mbx/delete'?b.box:qs.get('box'))||'me'));
     if(!bx)return send(403,{error:'Boîte mail inaccessible'});
     const f=(path==='admin/mbx/delete'?b.f:qs.get('f'))==='out'?'out':'in',d=await mbxRead(bx.key);
-    if(path==='admin/mbx/list')return send(200,{address:bx.address,messages:d[f].filter(m=>!m.del).slice(0,100).map(m=>({id:m.id,from:m.from,name:m.name||'',to:m.to,subject:m.subject,time:m.time,unread:!!m.unread&&f==='in',att:(m.att||[]).length>0,summary:String(m.text||'').replace(/\s+/g,' ').slice(0,100)}))});
+    if(path==='admin/mbx/list')return send(200,{address:bx.address,messages:d[f].filter(m=>!m.del).slice(0,100).map(m=>({id:m.id,from:m.from,name:m.name||'',to:m.to,subject:m.subject,time:m.time,unread:!!m.unread&&f==='in',status:(m.ticket&&m.ticket.status)||'new',assignee:(m.ticket&&m.ticket.assigneeName)||'',att:(m.att||[]).length>0,summary:String(m.text||'').replace(/\s+/g,' ').slice(0,100)}))});
     const id=String(path==='admin/mbx/delete'?b.id:qs.get('id')||''),m=d[f].find(x=>x.id===id&&!x.del);
     if(!m)return send(404,{error:'Message introuvable'});
     if(path==='admin/mbx/delete'){m.del=true;await mbxWrite(bx.key,d);return send(200,{})}
@@ -645,7 +906,7 @@ async function main(req,res){
   if(path==='admin/backup'){
     if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
     const r=await dbq('SELECT name,value FROM kv ORDER BY name');
-    return send(200,{date:Date.now(),data:Object.fromEntries(r.map(x=>[x.name,x.value]))});
+    return send(200,{date:Date.now(),data:Object.fromEntries(r.filter(x=>!String(x.name).startsWith('settle-')).map(x=>[x.name,x.value]))});
   }
   if(path==='admin/restore'){
     if(!admin)return send(403,{error:"Action réservée à l'administrateur principal"});
