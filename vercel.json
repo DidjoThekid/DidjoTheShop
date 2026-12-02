@@ -8,6 +8,9 @@
     {"source": "/contact", "destination": "/contact.html"},
     {"source": "/p/:id", "destination": "/product.html"}
   ],
+  "crons": [
+    {"path": "/api/cron", "schedule": "0 3 * * *"}
+  ],
   "headers": [
     {
       "source": "/(.*)",
