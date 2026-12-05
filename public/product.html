@@ -2,7 +2,7 @@
 <script src="/logo.js"></script><link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="/style.css">
 <style>.pg{display:grid;grid-template-columns:1.1fr 1fr;gap:34px;align-items:start;perspective:1000px}.big{width:100%;aspect-ratio:1/1;object-fit:cover;border-radius:24px;box-shadow:0 30px 60px -20px rgba(79,70,229,.4);transition:transform .15s}.th{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}.th img{width:74px;height:74px;object-fit:cover;border-radius:14px;cursor:pointer;border:2px solid transparent;transition:transform .3s var(--spring),border-color .2s}.th img.on,.th img:hover{border-color:var(--acc);transform:translateY(-3px)}
 .collab{display:flex;align-items:center;justify-content:center;gap:18px;flex-wrap:wrap;margin:18px 0 6px;padding:14px 16px;border:1px solid var(--line);border-radius:18px;background:var(--card)}.collab img{height:56px;max-width:140px;object-fit:contain}.collab b.x{font-size:1.6rem;font-weight:800}.collab-t{font-weight:800;text-align:center;margin:0 0 14px}
-.acts{display:flex;gap:10px;flex-wrap:wrap}.acts button{flex:1 1 150px}
+.chip{padding:8px 16px;border:2px solid var(--line);border-radius:999px;background:var(--card);color:inherit;cursor:pointer;font-weight:600;font-size:.95rem}.chip.on{border-color:var(--acc);background:var(--acc);color:#fff}.acts{display:flex;gap:10px;flex-wrap:wrap}.acts button{flex:1 1 150px}
 @media(max-width:760px){.pg{grid-template-columns:1fr}}</style></head><body>
 <header><b class="brand"><img data-logo alt="">DidjoTheSHOP</b><a href="/">Boutique</a><a href="/contact.html">Contact</a><a href="/seller.html">Vendre</a><a href="/#panier">Panier</a><a href="/#compte">Compte</a></header>
 <main id="v"><p class="mut">Chargement…</p></main>
@@ -16,14 +16,26 @@ const id=location.pathname.split('/').pop()||new URLSearchParams(location.search
 const r=await fetch('/api/product?id='+encodeURIComponent(id));P=await r.json();if(!r.ok)throw new Error(P.error);
 const im=P.images&&P.images.length?P.images:(P.image?[P.image]:[]);document.title=P.name+' · DidjoTheSHOP';
 const c=P.collab&&P.collab.brand&&/^https:\/\//.test(P.collab.logo||'')?P.collab:null;
+const optsHtml=(P.options||[]).map((g,gi)=>`<div style="margin:14px 0"><b>${esc(g.name)}</b> <span class="mut">${g.multi?'(plusieurs choix possibles)':''}${g.required?' · obligatoire':' · facultatif'}</span><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${g.choices.map(c=>`<button type="button" class="chip" data-g="${gi}" data-v="${esc(c)}" onclick="pickOpt(${gi},this.dataset.v)">${esc(c)}</button>`).join('')}</div></div>`).join('');
 const collab=c?`<div class="collab" aria-label="Collaboration DidjoTheSHOP et ${esc(c.brand)}"><img src="${esc(window.DTK_LOGO)}" alt="DidjoTheSHOP"><b class="x">X</b><img src="${esc(c.logo)}" alt="${esc(c.brand)}"></div><p class="collab-t">DidjoTheSHOP X ${esc(c.brand)}</p>`:'';
 v.innerHTML=`<div class="pg"><div>${im.length?`<img id="big" class="big" src="${esc(im[0])}" alt="${esc(P.name)}">`:'<div class="ph" style="border-radius:24px"></div>'}<div class="th">${im.length>1?im.map((u,i)=>`<img class="${i?'':'on'}" src="${esc(u)}" alt="" onclick="pick(this)">`).join(''):''}</div></div>
-<div><h1>${esc(P.name)}</h1>${P.seller?`<p class="mut">Vendu par <b>${esc(P.seller)}</b></p>`:''}<p style="white-space:pre-line">${esc(P.desc)}</p>${collab}<p><span class="price">${eur(P.price)}${P.sub?' / mois':''}</span></p>${P.virtual?'<p class="mut">🎮 Article virtuel · non remboursable</p>':''}${P.stock===0?'<p class="err"><b>Article épuisé</b></p>':(P.stock!=null&&P.stock<=3?`<p class="mut">Plus que ${P.stock} en stock</p>`:'')}<div class="acts"><button onclick="add()" ${P.stock===0?'disabled':''}>Ajouter au panier</button><button onclick="buy()" ${P.stock===0?'disabled':''}>Payer</button></div><p id="ok" class="ok"></p><p><a href="/">← Retour à la boutique</a></p></div></div><div id="rv" style="margin-top:28px"></div>`;hit('/p/'+P.id);loadReviews();
+<div><h1>${esc(P.name)}</h1>${P.seller?`<p class="mut">Vendu par <b>${esc(P.seller)}</b></p>`:''}<p style="white-space:pre-line">${esc(P.desc)}</p>${collab}${optsHtml}<p><span class="price">${eur(P.price)}${P.sub?' / mois':''}</span></p>${P.virtual?'<p class="mut">🎮 Article virtuel · non remboursable</p>':''}${P.stock===0?'<p class="err"><b>Article épuisé</b></p>':(P.stock!=null&&P.stock<=3?`<p class="mut">Plus que ${P.stock} en stock</p>`:'')}<div class="acts"><button onclick="add()" ${P.stock===0?'disabled':''}>Ajouter au panier</button><button onclick="buy()" ${P.stock===0?'disabled':''}>Payer</button></div><p id="ok" class="ok"></p><p><a href="/">← Retour à la boutique</a></p></div></div><div id="rv" style="margin-top:28px"></div>`;hit('/p/'+P.id);loadReviews();
 const b=document.getElementById('big');if(b)b.parentNode.addEventListener('pointermove',e=>{const q=b.getBoundingClientRect();b.style.transform=`rotateY(${((e.clientX-q.left)/q.width-.5)*10}deg) rotateX(${(.5-(e.clientY-q.top)/q.height)*10}deg)`}),b.parentNode.addEventListener('pointerleave',()=>b.style.transform='');
 }catch(e){v.innerHTML='<h1>Article introuvable</h1><p><a href="/">Retour à la boutique</a></p>'}})();
 window.pick=i=>{document.getElementById('big').src=i.src;document.querySelectorAll('.th img').forEach(x=>x.classList.toggle('on',x===i))};
-window.add=()=>{let c={};try{c=JSON.parse(localStorage.cart||'{}')}catch{}if(P.stock!=null&&(c[P.id]||0)>=P.stock){document.getElementById('ok').innerHTML='Stock maximum atteint pour cet article ('+P.stock+')';return}c[P.id]=(c[P.id]||0)+1;try{localStorage.cart=JSON.stringify(c)}catch{}document.getElementById('ok').innerHTML='Ajouté au panier ! <a href="/#panier">Voir le panier</a>'};
-window.buy=()=>{add();location.href='/#panier'};
+window.add=()=>{const ok=document.getElementById('ok'),miss=(P.options||[]).filter((g,i)=>g.required&&!(SEL[i]&&SEL[i].size)).map(g=>g.name);
+ if(miss.length){ok.innerHTML='<span class="err">Choisis : '+miss.map(esc).join(', ')+'</span>';return false}
+ let c={};try{c=JSON.parse(localStorage.cart||'{}')}catch{}
+ const tot=Object.entries(c).filter(([k])=>k===P.id||k.startsWith(P.id+'~')).reduce((a,[,n])=>a+n,0);
+ if(P.stock!=null&&tot>=P.stock){ok.innerHTML='Stock maximum atteint pour cet article ('+P.stock+')';return false}
+ const key=ckey(P.id,selOpts());c[key]=(c[key]||0)+1;try{localStorage.cart=JSON.stringify(c)}catch{}
+ ok.innerHTML='Ajouté au panier ! <a href="/#panier">Voir le panier</a>';return true};
+window.buy=()=>{if(add())location.href='/#panier'};
+const ckey=(id,opts)=>{const k=opts?Object.keys(opts).sort():[];return k.length?id+'~'+encodeURIComponent(JSON.stringify(Object.fromEntries(k.map(n=>[n,[...opts[n]].sort()])))).replace(/'/g,'%27'):id};
+let SEL=[];
+const paintOpts=()=>document.querySelectorAll('.chip').forEach(x=>x.classList.toggle('on',(SEL[+x.dataset.g]||new Set()).has(x.dataset.v)));
+window.pickOpt=(g,v)=>{const grp=P.options[g],cur=SEL[g]||(SEL[g]=new Set());if(grp.multi){cur.has(v)?cur.delete(v):cur.add(v)}else{if(cur.has(v)&&!grp.required)cur.clear();else{cur.clear();cur.add(v)}}paintOpts()};
+const selOpts=()=>{const o={};(P.options||[]).forEach((g,i)=>{const s=[...(SEL[i]||[])];if(s.length)o[g.name]=s});return o};
 const stars=n=>'★'.repeat(Math.round(n))+'☆'.repeat(5-Math.round(n));
 window.loadReviews=async()=>{const box=document.getElementById('rv');if(!box)return;
  try{const r=await(await fetch('/api/reviews?product='+encodeURIComponent(P.id))).json();
