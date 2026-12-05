@@ -22,7 +22,7 @@ const dbq=async(text,params=[])=>{
   await READY;return sql.query(text,params);
 };
 /* Cache mémoire de 15 s pour les données qui changent rarement */
-const RC=globalThis.__rc||(globalThis.__rc=new Map()),CN=['maintenance','services','products','settings'];
+const RC=globalThis.__rc||(globalThis.__rc=new Map()),CN=['maintenance','services','products','settings','flags'];
 /* Lecture : une absence renvoie la valeur par défaut, mais une panne de base provoque une erreur (jamais de données vides par erreur) */
 const rd=async(n,d)=>{
   const c=CN.includes(n)&&RC.get(n);if(c&&c.t>Date.now()-15000)return c.v;
@@ -74,6 +74,34 @@ const upload=async b=>{
   return[200,{url:(E.SITE_URL||'https://didjotheshop.teamdtk.fr').replace(/\/$/,'')+'/api/img/'+id}];
 };
 
+/* ---------- Options d'article (boutons de texte à cliquer) ---------- */
+const optsOf=raw=>{
+  if(raw===null||(Array.isArray(raw)&&!raw.length))return{v:[]};
+  if(!Array.isArray(raw)||raw.length>3)return{err:"3 groupes d'options maximum"};
+  const v=[];
+  for(const g of raw){
+    const name=String(g&&g.name||'').trim().slice(0,30);
+    const choices=[...new Set((Array.isArray(g&&g.choices)?g.choices:[]).map(c=>String(c).trim().slice(0,30)).filter(Boolean))];
+    if(!name)return{err:"Chaque groupe d'options a besoin d'un nom (ex : Taille)"};
+    if(choices.length<1||choices.length>12)return{err:'« '+name+' » : entre 1 et 12 boutons'};
+    if(v.some(x=>x.name.toLowerCase()===name.toLowerCase()))return{err:'Deux groupes ont le même nom'};
+    v.push({name,choices,multi:!!g.multi,required:!!g.required});
+  }
+  return{v};
+};
+const pickOpts=(p,raw)=>{
+  const out=[];raw=raw&&typeof raw==='object'?raw:{};
+  for(const g of p.options||[]){
+    const r=raw[g.name],sel=[...new Set((Array.isArray(r)?r:(r!=null?[r]:[])).map(String))].filter(v=>g.choices.includes(v));
+    if(!g.multi&&sel.length>1)return{err:'« '+p.name+' » : un seul choix possible pour '+g.name};
+    if(g.required&&!sel.length)return{err:'« '+p.name+' » : choisis une option ('+g.name+')'};
+    if(sel.length)out.push({name:g.name,values:sel});
+  }
+  return{v:out};
+};
+const optTxt=i=>(i.opts||[]).map(o=>o.name+' : '+o.values.join(', ')).join(' · ');
+const clampLimit=n=>Math.max(40,Math.min(400,parseInt(n,10)||120));
+
 /* ---------- Journal d'activité ---------- */
 const auditAdd=async(id,actor,action,detail)=>{try{await dbq('INSERT INTO audit(actor_id,actor,action,detail) VALUES($1,$2,$3,$4)',[String(id||''),String(actor||'système').slice(0,80),String(action||'').slice(0,80),String(detail||'').slice(0,500)])}catch(e){console.error('audit',e.message)}};
 const sumBody=o=>Object.entries(o||{}).filter(([k])=>!['html','data','value','password','code','payload'].includes(k)).map(([k,v])=>k+'='+String(v&&typeof v==='object'?JSON.stringify(v):v).slice(0,60)).join(' ').slice(0,300);
@@ -94,7 +122,7 @@ const invoiceHtml=(o,users)=>{
   const u=users.find(x=>x.id===o.userId)||{},b=o.billing||{},ad=b.address||{};
   const bill=[b.name||u.name||'',o.email,ad.line1,ad.line2,[ad.postal_code,ad.city].filter(Boolean).join(' '),ad.country].filter(Boolean).map(esc).join('<br>');
   const td='padding:8px;border-bottom:1px solid #e5e7eb';
-  const lines=(o.items||[]).map(i=>{const sh=i.sellerId?((users.find(x=>x.id===i.sellerId)||{}).seller||{}).shop:'';return `<tr><td style="${td}">${esc(i.name)}${i.virtual?' (virtuel)':''}${i.sub?' (abonnement mensuel)':''}${sh?`<br><small style="color:#6b7280">Vendu par ${esc(sh)}</small>`:''}</td><td style="${td};text-align:right">${i.qty}</td><td style="${td};text-align:right">${eurc(i.price)}</td><td style="${td};text-align:right">${eurc(i.price*i.qty)}</td></tr>`}).join('');
+  const lines=(o.items||[]).map(i=>{const sh=i.sellerId?((users.find(x=>x.id===i.sellerId)||{}).seller||{}).shop:'';return `<tr><td style="${td}">${esc(i.name)}${i.virtual?' (virtuel)':''}${i.sub?' (abonnement mensuel)':''}${i.opts&&i.opts.length?`<br><small style="color:#6b7280">${esc(optTxt(i))}</small>`:''}${sh?`<br><small style="color:#6b7280">Vendu par ${esc(sh)}</small>`:''}</td><td style="${td};text-align:right">${i.qty}</td><td style="${td};text-align:right">${eurc(i.price)}</td><td style="${td};text-align:right">${eurc(i.price*i.qty)}</td></tr>`}).join('');
   const ship=`<tr><td style="${td}">Livraison${o.relay?' (point relais)':''}</td><td style="${td}"></td><td style="${td}"></td><td style="${td};text-align:right">${o.shipping>0?eurc(o.shipping):(o.plus?'Offerte (Plus)':'Offerte')}</td></tr>`;
   const disc=o.paidAmount!=null&&o.paidAmount<o.total?o.total-o.paidAmount:0;
   const paid=o.paidAmount!=null?o.paidAmount:o.total;
@@ -142,7 +170,7 @@ const invoicePdf=(o,users)=>{
   for(let i=0;i<n;i++){if(bill[i])txt(bill[i],M,y,9);if(dl[i])txt(dl[i],310,y,9);y-=12}
   y-=14;tableHead();
   const eurp=c=>(c/100).toFixed(2).replace('.',',')+' €';
-  const rowsData=(o.items||[]).map(i=>{const sh=i.sellerId?((users.find(x=>x.id===i.sellerId)||{}).seller||{}).shop:'';return{d:i.name+(i.virtual?' (virtuel)':'')+(i.sub?' (abonnement mensuel)':'')+(sh?' - vendu par '+sh:''),q:String(i.qty),p:eurp(i.price),t:eurp(i.price*i.qty)}});
+  const rowsData=(o.items||[]).map(i=>{const sh=i.sellerId?((users.find(x=>x.id===i.sellerId)||{}).seller||{}).shop:'';return{d:i.name+(i.virtual?' (virtuel)':'')+(i.sub?' (abonnement mensuel)':'')+(i.opts&&i.opts.length?' ('+optTxt(i)+')':'')+(sh?' - vendu par '+sh:''),q:String(i.qty),p:eurp(i.price),t:eurp(i.price*i.qty)}});
   rowsData.push({d:'Livraison'+(o.relay?' (point relais)':''),q:'',p:'',t:o.shipping>0?eurp(o.shipping):(o.plus?'Offerte (Plus)':'Offerte')});
   for(const r of rowsData){
     const ls=pdfWrap(r.d,270,9,false),h=ls.length*12+8;
@@ -241,7 +269,7 @@ const totpCheck=(secret,code,last=0)=>{if(!/^\d{6}$/.test(code))return 0;const n
 /* Actions d'employés qui doivent être validées par l'admin principal */
 const EMP_OK=['admin/data','admin/upload','admin/requests','admin/mail/','admin/mbx/','admin/product','admin/mail-html','admin/order','admin/shipping','admin/reviews','admin/review-decide','admin/notes','admin/note-add'];
 const precheck=(p,b)=>{
-  if(p==='admin/product'&&!b.del){if(!String(b.name||'').trim()||!(Number(b.price)>0))return 'Nom et prix requis';const c=collabOf(b.collab);if(c.err)return c.err}
+  if(p==='admin/product'&&!b.del){if(!String(b.name||'').trim()||!(Number(b.price)>0))return 'Nom et prix requis';const c=collabOf(b.collab);if(c.err)return c.err;if(b.options!==undefined){const oo=optsOf(b.options);if(oo.err)return oo.err}}
   if(p==='admin/mail-html'&&(!String(b.subject||'').trim()||!text(clean(b.html))))return 'Objet et message requis';
   if(p==='admin/mail/send'&&(!addr(b.to)||!String(b.subject||'').trim()||!text(clean(b.html))))return 'Destinataire, objet et message requis';
   if(p==='admin/mail/delete'&&!(/^\d+$/.test(String(b.folder))&&/^\d+$/.test(String(b.id))))return 'Message invalide';
@@ -290,13 +318,19 @@ async function main(req,res){
   const RLR={login:[15,6e5],register:[5,36e5],verify:[20,6e5],'set-password':[10,6e5],'email/change':[5,36e5],order:[30,6e5],'cart/save':[60,6e5],'review/add':[10,36e5]};
   if(RLR[path]&&limited(path+'|'+ip,RLR[path][0],RLR[path][1]))return send(429,{error:'Trop de requêtes : réessaie dans quelques minutes'});
   const start=u=>{const age=(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)?43200:2592000;const p=Buffer.from(JSON.stringify({id:u.id,exp:Date.now()+age*1000,v:u.sv||0})).toString('base64url');setCk(p+'.'+sign(p),age)};
-  const pub=u=>({needs2fa:(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||!!u.employee)&&!u.totp,name:u.name,email:u.email,admin:u.email===(E.ADMIN_EMAIL||'').toLowerCase(),totp:!!u.totp,address:u.address||'',employee:!!u.employee,unsubscribed:!!u.unsubscribed,seller:u.seller?{status:u.seller.status,shop:u.seller.shop}:null});
+  const pub=u=>({tour:!!u.newcomer&&!u.tourDone,needs2fa:(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||!!u.employee)&&!u.totp,name:u.name,email:u.email,admin:u.email===(E.ADMIN_EMAIL||'').toLowerCase(),totp:!!u.totp,address:u.address||'',employee:!!u.employee,unsubscribed:!!u.unsubscribed,seller:u.seller?{status:u.seller.status,shop:u.seller.shop}:null});
   const issue=async u=>{
     if(u.code&&u.code.sent>Date.now()-3e4)return send(429,{error:'Attends 30 secondes avant de redemander un code'});
     const c=String(crypto.randomInt(0,1e6)).padStart(6,'0');
     u.code={h:sign('c'+u.id+c),exp:Date.now()+6e5,tries:0,sent:Date.now()};await wr('users',users);
     const sent=await mail(u.email,'Ton code de connexion DidjoTheSHOP',`<p>Ton code : <b style="font-size:20px;letter-spacing:3px">${c}</b></p><p>Il est valable 10 minutes. Si ce n'est pas toi, ignore ce mail.</p>`);
     return sent?send(200,{step:'code',email:u.email,method:'mail'}):send(502,{error:"Impossible d'envoyer le code, réessaie plus tard"});
+  };
+  /* Mail de bienvenue (une seule fois, à la première connexion d'un nouveau client) */
+  const welcome=async u=>{
+    if(!u.newcomer||u.welcomed)return;
+    u.welcomed=true;await wr('users',users);
+    await mail(u.email,'Bienvenue chez DidjoTheSHOP !',`<div style="font-family:Arial,sans-serif;color:#142033;max-width:560px"><h2>Bienvenue ${esc(u.name)} 👋</h2><p>Ton compte est prêt. Voici comment profiter du site en une minute :</p><ol style="line-height:1.7"><li><b>La boutique</b> : parcours les articles sur l'accueil. Les collaborations sont en haut et la barre de recherche t'aide à trouver un article.</li><li><b>Les fiches article</b> : photos, description, avis clients et options à choisir (taille, couleur…).</li><li><b>Le panier</b> : ajuste les quantités, renseigne ton adresse, puis « Commander et payer ». Le paiement est sécurisé par Stripe et tu peux y saisir un code promo.</li><li><b>DidjoTheSHOP Plus</b> : 9,99 € par mois ou 99,99 € par an pour la livraison offerte et plus rapide en point relais.</li><li><b>Ton compte</b> : suis tes commandes, télécharge tes factures en PDF, gère tes informations et active l'authentification en 2 étapes.</li></ol><p><a href="${origin}">Ouvrir la boutique</a></p><p style="color:#6b7280;font-size:13px">Une question ? Écris-nous à contact@teamdtk.fr.</p></div>`);
   };
   const stripeCustomer=async u=>{if(!u.stripeId){const c=await stripe.customers.create({email:u.email,name:u.name,metadata:{userId:u.id}});u.stripeId=c.id;await wr('users',users)}return u.stripeId};
   /* Facture : numéro continu (FA-année-00001), envoyée une seule fois par mail au paiement */
@@ -337,7 +371,7 @@ async function main(req,res){
   };
   const checkout=async(o,orders)=>{
     const mode=o.items.some(i=>i.sub)?'subscription':'payment';
-    const line_items=o.items.map(i=>({quantity:i.qty,price_data:{currency:'eur',unit_amount:i.price,product_data:{name:i.virtual?i.name+' (virtuel, non remboursable)':i.name},...(i.sub?{recurring:{interval:'month'}}:{})}}));
+    const line_items=o.items.map(i=>({quantity:i.qty,price_data:{currency:'eur',unit_amount:i.price,product_data:{name:(i.virtual?i.name+' (virtuel, non remboursable)':i.name)+(i.opts&&i.opts.length?' ('+optTxt(i)+')':'')},...(i.sub?{recurring:{interval:'month'}}:{})}}));
     if(o.shipping>0)line_items.push({quantity:1,price_data:{currency:'eur',unit_amount:o.shipping,product_data:{name:'Livraison'}}});
     const params={ui_mode:'hosted_page',mode,customer:await stripeCustomer(user),client_reference_id:o.id,metadata:{orderId:o.id},line_items,success_url:origin+'/?session_id={CHECKOUT_SESSION_ID}#compte',cancel_url:origin+'/#compte',billing_address_collection:'required',phone_number_collection:{enabled:false},automatic_tax:{enabled:false},allow_promotion_codes:true,name_collection:{individual:{enabled:true,optional:true},business:{enabled:true,optional:true}},saved_payment_method_options:{payment_method_save:'enabled'},integration_identifier:'hosted_web_0001',origin_context:'web'};
     if(mode==='payment')params.submit_type='auto';else params.payment_method_collection='always';
@@ -363,6 +397,7 @@ async function main(req,res){
         const c=collabOf(b.collab);if(c.err)return[400,{error:c.err}];
         const p={...old,id:b.id||uid(),name:String(b.name||'').slice(0,80),desc:String(b.desc||'').slice(0,2000),price:Math.round(Number(b.price)*100)||0,image:imgs[0]||(okU(String(b.image||old.image||''))?String(b.image||old.image||''):''),images:imgs,sub:!!b.sub,virtual:b.virtual===undefined?!!old.virtual:!!b.virtual};
         if(!c.skip){if(c.v)p.collab=c.v;else delete p.collab}
+        if(b.options!==undefined){const oo=optsOf(b.options);if(oo.err)return[400,{error:oo.err}];if(oo.v.length)p.options=oo.v;else delete p.options}
         if(b.stock!==undefined)p.stock=(b.stock===null||b.stock==='')?null:Math.max(0,Math.min(99999,parseInt(b.stock,10)||0));
         if(!p.name||p.price<=0)return[400,{error:'Nom et prix requis'}];
         const i=ps.findIndex(x=>x.id===p.id);i<0?ps.push(p):ps[i]=p;b.id=p.id}
@@ -553,7 +588,7 @@ async function main(req,res){
     if(user){const my=await dbq('SELECT status FROM reviews WHERE product_id=$1 AND user_id=$2',[pid,user.id]);mine=my.length?my[0].status:null;if(!mine)can=(await rd('orders',[])).some(o=>o.userId===user.id&&o.paid&&(o.items||[]).some(i=>i.id===pid))}
     return send(200,{count:agg[0]?agg[0].n:0,avg:agg[0]&&agg[0].avg?Math.round(agg[0].avg*10)/10:0,list,can,mine});
   }
-  if(path==='products')return send(200,{products:(await rd('products',[])).map(pubP).sort((a,b)=>!!b.collab-!!a.collab),shipping:(await rd('settings',{shipping:0})).shipping});
+  if(path==='products')return send(200,{descLimit:clampLimit((await rd('flags',{})).descLimit),products:(await rd('products',[])).map(pubP).sort((a,b)=>!!b.collab-!!a.collab),shipping:(await rd('settings',{shipping:0})).shipping});
   if(path==='me')return send(200,user?pub(user):null);
   if(path==='logout'){setCk('',0);return send(200,{})}
   if(path==='register'){
@@ -561,7 +596,7 @@ async function main(req,res){
     if(email===(E.ADMIN_EMAIL||'').toLowerCase())return send(403,{error:'Cette adresse est réservée'});
     if(!name||!/^\S+@\S+\.\S+$/.test(email)||String(b.password||'').length<8)return send(400,{error:'Nom, email valide et mot de passe de 8 caractères minimum requis'});
     if(users.some(u=>u.email===email))return send(409,{error:'Un compte existe déjà avec cet email'});
-    const u={id:uid(),name,email,hash:hash(b.password),banned:false,created:Date.now()};
+    const u={id:uid(),name,email,hash:hash(b.password),banned:false,created:Date.now(),newcomer:true};
     users.push(u);return issue(u);
   }
   if(path==='login'){
@@ -585,12 +620,12 @@ async function main(req,res){
     if(u&&!u.banned&&u.totp&&u.pend&&u.pend.exp>Date.now()){
       const st=totpCheck(u.totp.secret,code,u.totp.last||0);
       if(!st){u.pend.tries++;if(u.pend.tries>=5)delete u.pend;await wr('users',users);return send(400,{error:'Code incorrect'})}
-      u.totp.last=st;delete u.pend;u.verified=true;await wr('users',users);start(u);if(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)await auditAdd(u.id,u.name,'Connexion','2FA');return send(200,pub(u));
+      u.totp.last=st;delete u.pend;u.verified=true;await wr('users',users);start(u);await welcome(u);if(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)await auditAdd(u.id,u.name,'Connexion','2FA');return send(200,pub(u));
     }
     if(!u||u.banned||!u.code||u.code.exp<Date.now())return send(400,{error:'Code expiré : reconnecte-toi pour en recevoir un nouveau'});
     const g=sign('c'+u.id+code);
     if(!crypto.timingSafeEqual(Buffer.from(g),Buffer.from(u.code.h))){u.code.tries++;if(u.code.tries>=5)delete u.code;await wr('users',users);return send(400,{error:'Code incorrect'})}
-    delete u.code;delete u.pend;u.verified=true;await wr('users',users);start(u);if(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)await auditAdd(u.id,u.name,'Connexion','code par mail');return send(200,pub(u));
+    delete u.code;delete u.pend;u.verified=true;await wr('users',users);start(u);await welcome(u);if(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)await auditAdd(u.id,u.name,'Connexion','code par mail');return send(200,pub(u));
   }
   if(path==='employees')return send(200,users.filter(u=>u.employee&&!u.banned).map(u=>({name:u.name,email:u.email})));
   if(path==='product'){const id=qs.get('id');const p=(await rd('products',[])).find(x=>x.id===id);if(!p)return send(404,{error:'Article introuvable'});const s=p.sellerId&&users.find(u=>u.id===p.sellerId);return send(200,{...pubP(p),seller:s&&s.seller?s.seller.shop:''})}
@@ -602,6 +637,7 @@ async function main(req,res){
   }
   if(!user)return send(401,{error:'Connecte-toi pour continuer'});
 
+  if(path==='tour/done'){user.tourDone=true;await wr('users',users);return send(200,{})}
   if(path==='cart/save'){
     const items=(Array.isArray(b.items)?b.items:[]).slice(0,40).map(i=>({id:String(i.id||'').slice(0,40),qty:Math.min(99,Math.max(1,i.qty|0))})).filter(i=>i.id);
     if(!items.length)await dbq('DELETE FROM carts WHERE user_id=$1',[user.id]);
@@ -699,8 +735,11 @@ async function main(req,res){
   if(path==='orders')return send(200,(await rd('orders',[])).filter(o=>o.userId===user.id&&!o.archived).reverse());
   if(path==='order'){
     const prods=await rd('products',[]),{shipping}=await rd('settings',{shipping:0});
-    const items=(b.items||[]).map(i=>{const p=prods.find(x=>x.id===i.id);return p&&{id:p.id,name:p.name,price:p.price,sub:!!p.sub,virtual:!!p.virtual,sellerId:p.sellerId||'',qty:Math.min(99,Math.max(1,i.qty|0))}}).filter(Boolean);
-    const lack=(b.items||[]).map(i=>{const p=prods.find(x=>x.id===i.id);return p&&p.stock!=null&&Math.min(99,Math.max(1,i.qty|0))>p.stock?p:null}).find(Boolean);
+    let optErr='';
+    const items=(Array.isArray(b.items)?b.items:[]).slice(0,40).map(i=>{const p=prods.find(x=>x.id===i.id);if(!p)return null;const sel=pickOpts(p,i.opts);if(sel.err){optErr=sel.err;return null}return{id:p.id,name:p.name,price:p.price,sub:!!p.sub,virtual:!!p.virtual,sellerId:p.sellerId||'',qty:Math.min(99,Math.max(1,i.qty|0)),...(sel.v.length?{opts:sel.v}:{})}}).filter(Boolean);
+    if(optErr)return send(400,{error:optErr});
+    const need={};items.forEach(i=>{need[i.id]=(need[i.id]||0)+i.qty});
+    const lack=prods.find(p=>p.stock!=null&&need[p.id]>p.stock);
     if(lack)return send(400,{error:lack.stock>0?`Stock insuffisant pour « ${lack.name} » : il en reste ${lack.stock}`:`« ${lack.name} » est épuisé`});
     const hasReal=items.some(i=>!i.virtual),hasVirt=items.some(i=>i.virtual);
     const plus=await plusRefresh(user),relay=plus&&hasReal&&b.mode==='relay',ship=hasReal&&!plus?shipping:0;
@@ -743,7 +782,8 @@ async function main(req,res){
     const S=await svc(),ad=u=>{const sv=S.find(x=>x.id===u.service);return u.mailbox&&sv?u.mailbox+'@'+sv.sub+'.'+MD:''};
     const ulist=(admin||can('bulkmail'))?users.map(u=>({id:u.id,created:u.created||0,isAdmin:u.email===AEM,name:u.name,email:u.email,banned:u.banned,employee:!!u.employee,plus:!!(u.plus&&u.plus.active),unsubscribed:!!u.unsubscribed,service:u.service||'',mailbox:u.mailbox||'',address:admin?ad(u):'',seller:u.seller?{status:u.seller.status,shop:u.seller.shop,type:u.seller.type,siret:admin?u.seller.siret:'',desc:admin?u.seller.desc:''}:null})):[];
     let noteCounts={order:{},user:{}};if(can('orders')){try{for(const r of await dbq('SELECT kind,target,count(*)::int AS n FROM notes GROUP BY kind,target'))(noteCounts[r.kind]||(noteCounts[r.kind]={}))[r.target]=r.n}catch(e){}}
-    return send(200,{noteCounts,flags:admin?await rd('flags',{}):{},role:admin?'admin':'employee',zoho:!!(E.ZOHO_CLIENT_ID&&E.ZOHO_REFRESH_TOKEN)&&can('contact'),perms:admin?Object.keys(PERMS):myP,svcName:my?my.name:'',maildomain:MD,services:admin?S:[],permList:admin?PERMS:{},products:can('products')?await rd('products',[]):[],orders:can('orders')?(await rd('orders',[])).reverse().map(o=>({...o,name:users.find(u=>u.id===o.userId)?.name||''})):[],users:ulist,shipping:(await rd('settings',{shipping:0})).shipping});
+    const fl=await rd('flags',{});
+    return send(200,{noteCounts,descLimit:clampLimit(fl.descLimit),flags:admin?fl:{},role:admin?'admin':'employee',zoho:!!(E.ZOHO_CLIENT_ID&&E.ZOHO_REFRESH_TOKEN)&&can('contact'),perms:admin?Object.keys(PERMS):myP,svcName:my?my.name:'',maildomain:MD,services:admin?S:[],permList:admin?PERMS:{},products:can('products')?await rd('products',[]):[],orders:can('orders')?(await rd('orders',[])).reverse().map(o=>({...o,name:users.find(u=>u.id===o.userId)?.name||''})):[],users:ulist,shipping:(await rd('settings',{shipping:0})).shipping});
   }
 
   if(path==='admin/requests'){
@@ -780,7 +820,7 @@ async function main(req,res){
   }
   if(path==='admin/flags'){
     if(!admin)return NOADM();
-    if(req.method==='POST'){const f=await rd('flags',{});if(b.cartReminders!==undefined)f.cartReminders=!!b.cartReminders;await wr('flags',f);return send(200,f)}
+    if(req.method==='POST'){const f=await rd('flags',{});if(b.cartReminders!==undefined)f.cartReminders=!!b.cartReminders;if(b.descLimit!==undefined)f.descLimit=clampLimit(b.descLimit);await wr('flags',f);return send(200,f)}
     return send(200,await rd('flags',{}));
   }
   if(path==='admin/promos'){
@@ -1014,7 +1054,7 @@ async function main(req,res){
       old?ps[ps.indexOf(old)]=p:ps.push(p)}
     await wr('products',ps);return send(200,{});
   }
-  if(path==='seller/orders')return send(200,(await rd('orders',[])).filter(o=>o.paid&&o.items.some(i=>i.sellerId===user.id)).reverse().map(o=>{const it=o.items.filter(i=>i.sellerId===user.id);return{id:o.id,date:o.date,address:o.address,items:it.map(i=>i.name+' ×'+i.qty),net:Math.floor(it.reduce((a,i)=>a+i.price*i.qty,0)*(100-pct)/100),tracking:(o.sellerShip||{})[user.id]||'',paidOut:!!o.transferred}}));
+  if(path==='seller/orders')return send(200,(await rd('orders',[])).filter(o=>o.paid&&o.items.some(i=>i.sellerId===user.id)).reverse().map(o=>{const it=o.items.filter(i=>i.sellerId===user.id);return{id:o.id,date:o.date,address:o.address,items:it.map(i=>i.name+(i.opts&&i.opts.length?' ('+optTxt(i)+')':'')+' ×'+i.qty),net:Math.floor(it.reduce((a,i)=>a+i.price*i.qty,0)*(100-pct)/100),tracking:(o.sellerShip||{})[user.id]||'',paidOut:!!o.transferred}}));
   if(path==='seller/order'){
     const orders=await rd('orders',[]),o=orders.find(x=>x.id===b.id&&x.paid&&x.items.some(i=>i.sellerId===user.id));if(!o)return send(404,{error:'Commande introuvable'});
     const t=String(b.tracking||'').slice(0,80);o.sellerShip={...(o.sellerShip||{}),[user.id]:t};await wr('orders',orders);
