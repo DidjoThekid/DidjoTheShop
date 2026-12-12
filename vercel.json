@@ -1,4 +1,4 @@
-´{
+{
   "rewrites": [
     {
       "source": "/api/:p*",
@@ -213,10 +213,5 @@
         }
       ]
     }
-  ],
-  "functions": {
-    "api/index.js": {
-      "maxDuration": 60
-    }
-  }
+  ]
 }
