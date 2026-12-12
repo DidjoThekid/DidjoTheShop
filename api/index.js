@@ -15,7 +15,8 @@ const SCHEMA=[
  'CREATE TABLE IF NOT EXISTS notes (id bigserial PRIMARY KEY, kind text NOT NULL, target text NOT NULL, author text, body text NOT NULL, t timestamptz NOT NULL DEFAULT now())',
  'CREATE TABLE IF NOT EXISTS visits (day date NOT NULL, path text NOT NULL, views int NOT NULL DEFAULT 0, uniq int NOT NULL DEFAULT 0, PRIMARY KEY (day, path))',
  "CREATE TABLE IF NOT EXISTS giftcards (code text PRIMARY KEY, amount_cents int NOT NULL, balance_cents int NOT NULL, status text NOT NULL DEFAULT 'active', buyer_id text, buyer_email text, recipient_name text, recipient_email text, message text, order_id text, source text NOT NULL DEFAULT 'purchase', created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz)",
- "CREATE TABLE IF NOT EXISTS giftcard_uses (id bigserial PRIMARY KEY, code text NOT NULL, order_id text NOT NULL, amount_cents int NOT NULL, status text NOT NULL DEFAULT 'reserved', t timestamptz NOT NULL DEFAULT now())"
+ "CREATE TABLE IF NOT EXISTS giftcard_uses (id bigserial PRIMARY KEY, code text NOT NULL, order_id text NOT NULL, amount_cents int NOT NULL, status text NOT NULL DEFAULT 'reserved', t timestamptz NOT NULL DEFAULT now())",
+ "CREATE TABLE IF NOT EXISTS login_fails (key text PRIMARY KEY, n int NOT NULL DEFAULT 0, locked_until timestamptz, updated_at timestamptz NOT NULL DEFAULT now())"
 ];
 let READY=null;
 const dbq=async(text,params=[])=>{
@@ -43,6 +44,14 @@ const ok=(pw,h)=>{const a=Buffer.from(hash(pw,h.split(':')[0])),b=Buffer.from(h)
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const mail=(to,subject,html,attachments)=>fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+E.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:E.MAIL_FROM,reply_to:E.MAIL_REPLY_TO,to,subject,html,...(attachments&&attachments.length?{attachments}:{})})}).then(async r=>{if(!r.ok)console.error('Resend',r.status,await r.text());return r.ok}).catch(e=>{console.error('Resend',e);return false});
 const uid=()=>crypto.randomBytes(6).toString('hex');
+/* Limitation des connexions : délai progressif puis verrouillage, par IP et par e-mail (compte existant ou non) */
+const lfCheck=async keys=>{const r=await dbq("SELECT COALESCE(MAX(CEIL(EXTRACT(EPOCH FROM (locked_until-now())))),0)::int AS wait FROM login_fails WHERE key=ANY($1::text[]) AND locked_until>now()",[keys]);return r[0]?r[0].wait:0};
+const lfFail=async keys=>{for(const k of keys){
+  const r=await dbq("INSERT INTO login_fails(key,n,locked_until,updated_at) VALUES($1,1,NULL,now()) ON CONFLICT (key) DO UPDATE SET n=CASE WHEN login_fails.updated_at < now()-interval '1 hour' THEN 1 ELSE login_fails.n+1 END, updated_at=now() RETURNING n",[k]);
+  const n=r[0].n,free=k.startsWith('ip:')?20:5;
+  if(n>=free)await dbq("UPDATE login_fails SET locked_until=now()+$2::int*interval '1 second' WHERE key=$1",[k,Math.min(3600,30*2**(n-free))]);
+}};
+const lfOk=async keys=>{await dbq('DELETE FROM login_fails WHERE key=$1',[keys[1]])};
 
 /* ---------- Helpers partagés ---------- */
 const TAGS=['p','br','div','span','b','strong','i','em','u','s','strike','h1','h2','h3','ul','ol','li','a','blockquote','hr','font'];
@@ -367,7 +376,7 @@ async function main(req,res){
     if(!claim.length)return false;
     const orders=await rd('orders',[]),o=orders.find(x=>x.id===oid);
     if(!o||o.paid)return false;
-    o.paid=true;o.paidAmount=s.amount_total;
+    o.paid=true;o.paidAmount=s.amount_total;o.status='En préparation';
     const cd=s.customer_details||{},ca=cd.address||null;
     o.billing={name:String(cd.name||'').slice(0,120),address:ca?{line1:String(ca.line1||'').slice(0,120),line2:String(ca.line2||'').slice(0,120),postal_code:String(ca.postal_code||'').slice(0,20),city:String(ca.city||'').slice(0,80),country:String(ca.country||'').slice(0,40)}:null};
     await payout(o).catch(e=>console.error('Payout',e.message));
@@ -401,6 +410,19 @@ async function main(req,res){
     await mail(o.email,`Ta carte cadeau DidjoTheSHOP de ${eurc(o.total)} 🎁`,giftMailHtml(card,{buyerName:buyer.name,toBuyer:true,origin}));
     if(g.recipientEmail)await mail(g.recipientEmail,`${buyer.name||'Quelqu\'un'} t'offre une carte cadeau DidjoTheSHOP 🎁`,giftMailHtml(card,{buyerName:buyer.name,toBuyer:false,origin}));
   };
+  const cancelUnpaid=async(o,orders)=>{
+    if(o.paid)return 'paid';
+    if(o.sessionId&&stripe){
+      try{
+        const s=await stripe.checkout.sessions.retrieve(o.sessionId);
+        if(s.payment_status==='paid'){await settle(o.id,s);return 'paid'}
+        if(s.status==='open')await stripe.checkout.sessions.expire(o.sessionId);
+      }catch(e){console.error('Annulation',e.message);return 'error'}
+    }
+    await giftRelease(o.id);
+    o.status='Annulée';o.archived=true;delete o.gift;delete o.due;
+    await wr('orders',orders);return 'ok';
+  };
   const sendInvoice=async(o,orders,again)=>{
     if(!o.invoice){const y=new Date().getFullYear(),c=await rd('invoice-counter',{year:y,n:0});if(c.year!==y){c.year=y;c.n=0}c.n++;await wr('invoice-counter',c);o.invoice={no:`FA-${y}-${String(c.n).padStart(5,'0')}`,date:Date.now()}}
     let sent=false;
@@ -425,7 +447,7 @@ async function main(req,res){
     const mode=o.items.some(i=>i.sub)?'subscription':'payment';
     const line_items=o.items.map(i=>({quantity:i.qty,price_data:{currency:'eur',unit_amount:i.price,product_data:{name:(i.virtual?i.name+' (virtuel, non remboursable)':i.name)+(i.opts&&i.opts.length?' ('+optTxt(i)+')':'')},...(i.sub?{recurring:{interval:'month'}}:{})}}));
     if(o.shipping>0)line_items.push({quantity:1,price_data:{currency:'eur',unit_amount:o.shipping,product_data:{name:'Livraison'}}});
-    const params={ui_mode:'hosted_page',mode,customer:await stripeCustomer(user),client_reference_id:o.id,metadata:{orderId:o.id},line_items,success_url:origin+'/?session_id={CHECKOUT_SESSION_ID}#'+(o.giftcard?'cadeau':'compte'),cancel_url:origin+'/#'+(o.giftcard?'cadeau':'compte'),billing_address_collection:'required',phone_number_collection:{enabled:false},automatic_tax:{enabled:false},allow_promotion_codes:true,name_collection:{individual:{enabled:true,optional:true},business:{enabled:true,optional:true}},saved_payment_method_options:{payment_method_save:'enabled'},integration_identifier:'hosted_web_0001',origin_context:'web'};
+    const params={ui_mode:'hosted_page',mode,customer:await stripeCustomer(user),client_reference_id:o.id,metadata:{orderId:o.id},line_items,success_url:origin+'/?session_id={CHECKOUT_SESSION_ID}&o='+o.id+'#'+(o.giftcard?'cadeau':'compte'),cancel_url:origin+'/#'+(o.giftcard?'cadeau':'compte'),billing_address_collection:'required',phone_number_collection:{enabled:false},automatic_tax:{enabled:false},allow_promotion_codes:true,name_collection:{individual:{enabled:true,optional:true},business:{enabled:true,optional:true}},saved_payment_method_options:{payment_method_save:'enabled'},integration_identifier:'hosted_web_0001',origin_context:'web'};
     if(o.giftcard)params.allow_promotion_codes=false;
     if(o.gift&&o.gift.applied>0){const cp=await stripe.coupons.create({amount_off:o.gift.applied,currency:'eur',duration:'once',name:'Carte cadeau',max_redemptions:1});params.discounts=[{coupon:cp.id}];delete params.allow_promotion_codes}
     if(mode==='payment')params.submit_type='auto';else params.payment_method_collection='always';
@@ -472,6 +494,7 @@ async function main(req,res){
     },
     'admin/order':async b=>{
       const orders=await rd('orders',[]),o=orders.find(x=>x.id===b.id);if(!o)return[404,{error:'Commande introuvable'}];
+      if(!o.paid)return[400,{error:'Commande non payée : elle ne peut pas être traitée'}];
       const changed=o.status!==b.status||o.tracking!==b.tracking;o.status=b.status;o.tracking=String(b.tracking||'').slice(0,80);o.archived=o.status==='Livré';await wr('orders',orders);
       if(changed&&['Expédié','En cours de livraison','Livré'].includes(o.status))await mail(o.email,`Commande ${o.id} : ${o.status}`,`<p>Ta commande <b>${o.id}</b> est maintenant : <b>${esc(o.status)}</b>.</p>${o.tracking?`<p>Code de suivi : <b>${esc(o.tracking)}</b></p>`:''}`);
       return[200,{}];
@@ -667,15 +690,18 @@ async function main(req,res){
   }
   if(path==='login'){
     const em=String(b.email||'').trim().toLowerCase(),isAdm=em===(E.ADMIN_EMAIL||'').toLowerCase();
+    const lfKeys=['ip:'+ip,'em:'+crypto.createHash('sha256').update(em).digest('hex').slice(0,32)],lfWait=await lfCheck(lfKeys);
+    if(lfWait>0)return send(429,{error:'Trop de tentatives de connexion : réessaie dans '+(lfWait>=60?Math.ceil(lfWait/60)+' minute(s)':lfWait+' secondes')});
     if(isAdm&&!E.ADMIN_PASSWORD)return send(500,{error:'ADMIN_PASSWORD manquant dans les variables Vercel'});
     let u=users.find(x=>x.email===em);
     if(isAdm&&!u){u={id:uid(),name:'Admin',email:em,hash:'',banned:false,created:Date.now()};users.push(u)}
-    if(!u)return send(401,{error:'Email ou mot de passe incorrect'});
-    if(u.lock>Date.now())return send(429,{error:'Trop de tentatives : réessaie dans quelques minutes'});
+    if(!u){await lfFail(lfKeys);return send(401,{error:'Email ou mot de passe incorrect'})}
+    
     const pw=Buffer.from(String(b.password||'')),ap=Buffer.from(E.ADMIN_PASSWORD||'');
     const good=isAdm?pw.length===ap.length&&crypto.timingSafeEqual(pw,ap):ok(String(b.password||''),u.hash);
-    if(!good){u.fails=(u.fails||0)+1;if(u.fails>=5){u.lock=Date.now()+9e5;u.fails=0}await wr('users',users);return send(401,{error:'Email ou mot de passe incorrect'})}
+    if(!good){await lfFail(lfKeys);return send(401,{error:'Email ou mot de passe incorrect'})}
     if(u.banned)return send(403,{error:'Ce compte est suspendu'});
+    await lfOk(lfKeys);
     u.fails=0;
     if(u.totp&&!b.mail){u.pend={exp:Date.now()+6e5,tries:0};await wr('users',users);return send(200,{step:'code',email:u.email,method:'totp'})}
     delete u.pend;return issue(u);
@@ -710,7 +736,7 @@ async function main(req,res){
     if(b.accept!==true)return send(400,{error:"Tu dois accepter que la carte cadeau n'est ni remboursable ni échangeable"});
     const rn=String(b.recipientName||'').trim().slice(0,60),re=String(b.recipientEmail||'').trim().toLowerCase().slice(0,120),msg=String(b.message||'').trim().slice(0,300);
     if(re&&!/^\S+@\S+\.\S+$/.test(re))return send(400,{error:'Adresse e-mail du destinataire invalide'});
-    const o={id:'DJ'+uid().toUpperCase(),userId:user.id,email:user.email,items:[{id:'giftcard',name:'Carte cadeau '+amount+' €',price:amount*100,sub:false,virtual:true,sellerId:'',qty:1,gift:true}],shipping:0,total:amount*100,address:'',status:'En préparation',tracking:'',paid:false,date:Date.now(),virtualConsent:Date.now(),giftcard:{amount:amount*100,recipientName:rn,recipientEmail:re,message:msg}};
+    const o={id:'DJ'+uid().toUpperCase(),userId:user.id,email:user.email,items:[{id:'giftcard',name:'Carte cadeau '+amount+' €',price:amount*100,sub:false,virtual:true,sellerId:'',qty:1,gift:true}],shipping:0,total:amount*100,address:'',status:'En attente de paiement',tracking:'',paid:false,date:Date.now(),virtualConsent:Date.now(),giftcard:{amount:amount*100,recipientName:rn,recipientEmail:re,message:msg}};
     const orders=await rd('orders',[]);orders.push(o);await wr('orders',orders);
     let url=null;try{url=await checkout(o,orders)}catch(e){console.error('Stripe carte cadeau',e.message)}
     if(!url)return send(502,{error:'Paiement indisponible pour le moment, réessaie plus tard'});
@@ -841,6 +867,11 @@ async function main(req,res){
     let optErr='';
     const items=(Array.isArray(b.items)?b.items:[]).slice(0,40).map(i=>{const p=prods.find(x=>x.id===i.id);if(!p)return null;const sel=pickOpts(p,i.opts);if(sel.err){optErr=sel.err;return null}return{id:p.id,name:p.name,price:p.price,sub:!!p.sub,virtual:!!p.virtual,sellerId:p.sellerId||'',qty:Math.min(99,Math.max(1,i.qty|0)),...(sel.v.length?{opts:sel.v}:{})}}).filter(Boolean);
     if(optErr)return send(400,{error:optErr});
+    const MQ=Math.max(1,parseInt(E.MAX_QTY_ITEM,10)||10),MO=Math.max(MQ,parseInt(E.MAX_QTY_ORDER,10)||20),qn={};
+    items.forEach(i=>{qn[i.name]=(qn[i.name]||0)+i.qty});
+    const overI=Object.entries(qn).find(([,q])=>q>MQ);
+    if(overI)return send(400,{error:'Maximum '+MQ+' exemplaires par article (« '+overI[0]+' »)'});
+    if(items.reduce((a,i)=>a+i.qty,0)>MO)return send(400,{error:'Maximum '+MO+' articles par commande'});
     const need={};items.forEach(i=>{need[i.id]=(need[i.id]||0)+i.qty});
     const lack=prods.find(p=>p.stock!=null&&need[p.id]>p.stock);
     if(lack)return send(400,{error:lack.stock>0?`Stock insuffisant pour « ${lack.name} » : il en reste ${lack.stock}`:`« ${lack.name} » est épuisé`});
@@ -849,18 +880,24 @@ async function main(req,res){
     if(!items.length||(hasReal&&!relay&&String(b.address||'').trim().length<10))return send(400,{error:'Panier vide ou adresse incomplète'});
     if(relay&&String(b.relay||'').trim().length<8)return send(400,{error:'Indique le point relais choisi (nom et adresse)'});
     if(hasVirt&&b.acceptVirtual!==true)return send(400,{error:'Tu dois accepter que les articles virtuels ne sont pas remboursables'});
-    const o={id:'DJ'+uid().toUpperCase(),userId:user.id,email:user.email,items,shipping:ship,total:items.reduce((a,i)=>a+i.price*i.qty,0)+ship,address:relay?'POINT RELAIS : '+String(b.relay).trim().slice(0,350):String(b.address||'').slice(0,400),plus:plus&&hasReal,relay:!!relay,status:'En préparation',tracking:'',paid:false,date:Date.now(),virtualConsent:hasVirt?Date.now():0};
+    const o={id:'DJ'+uid().toUpperCase(),userId:user.id,email:user.email,items,shipping:ship,total:items.reduce((a,i)=>a+i.price*i.qty,0)+ship,address:relay?'POINT RELAIS : '+String(b.relay).trim().slice(0,350):String(b.address||'').slice(0,400),plus:plus&&hasReal,relay:!!relay,status:'En attente de paiement',tracking:'',paid:false,date:Date.now(),virtualConsent:hasVirt?Date.now():0};
     if(b.gift&&b.gift.code){
       if(items.some(i=>i.sellerId||i.sub))return send(400,{error:"La carte cadeau ne peut pas être utilisée avec les articles de vendeurs partenaires ni avec les abonnements : paie normalement ou retire ces articles."});
       const g=await giftReserve(b.gift.code,o.total,o.id);if(g.err)return send(400,{error:g.err});
       o.gift={code:g.code,applied:g.applied};o.due=o.total-g.applied;
     }
     const orders=await rd('orders',[]);orders.push(o);await wr('orders',orders);
-    await mail(user.email,`Commande ${o.id} enregistrée`,`<p>Bonjour ${esc(user.name)}, ta commande <b>${o.id}</b> est enregistrée (${(o.total/100).toFixed(2)} €).</p>`);
+    
     let url=null;
     if(o.gift&&o.due===0){await settle(o.id,{amount_total:0,customer_details:{name:user.name}});return send(200,{...o,paid:true,url:null})}
     if(stripe){try{url=await checkout(o,orders)}catch(e){console.error('Stripe',e.message)}}
     return send(200,{...o,url});
+  }
+  if(path==='order/cancel'){
+    const orders=await rd('orders',[]),o=orders.find(x=>x.id===b.orderId&&x.userId===user.id);
+    if(!o)return send(404,{error:'Commande introuvable'});
+    const r=await cancelUnpaid(o,orders);
+    return r==='error'?send(502,{error:'Annulation impossible, réessaie'}):send(200,{paid:r==='paid'});
   }
   if(path==='cards'){
     if(!stripe||!user.stripeId)return send(200,[]);
