@@ -14,14 +14,17 @@ main{max-width:980px;margin:0 auto;padding:20px 14px 80px}
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const api=async(p,b)=>{const r=await fetch('/api/'+p,b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Erreur');return j};
 const PEND="⏳ Demande envoyée : l'administrateur principal doit l'accepter (il a reçu un mail).";
-let D=null;
+let D=null,AUTO=null;
+const autoBox=()=>`<div class="card form" style="padding:18px;margin:14px 0"><h2 style="margin-top:0">🤖 Newsletter automatique</h2><p class="mut">Quand elle est activée, la boutique envoie toute seule un mail aux abonnés avec les <b>nouveaux articles</b> ajoutés depuis le dernier envoi. S'il n'y a aucun nouvel article, rien n'est envoyé.</p><label style="display:flex;gap:8px;align-items:center"><input id="ao" type="checkbox" style="width:auto" ${AUTO.on?'checked':''}> Activer l'envoi automatique</label><label for="af">Fréquence</label><select id="af"><option value="week" ${AUTO.freq!=='month'?'selected':''}>Chaque lundi (matin)</option><option value="month" ${AUTO.freq==='month'?'selected':''}>Le 1er de chaque mois</option></select><label for="ai">Petit texte d'introduction (facultatif)</label><textarea id="ai" rows="3" maxlength="500" placeholder="Ex : Voici les derniers articles arrivés sur la boutique !">${esc(AUTO.intro||'')}</textarea><p class="mut" style="font-size:13px">${AUTO.lastSent?'Dernier envoi automatique : '+fd(AUTO.lastSent):'Aucun envoi automatique pour le moment.'} À l'activation, les articles déjà en ligne ne sont pas renvoyés : seuls les futurs nouveaux articles le seront.</p><p class="row"><button onclick="autoSave()">Enregistrer</button><button class="alt" onclick="autoPreview()">Envoyer un aperçu à moi</button></p></div>`;
+window.autoSave=async()=>{try{AUTO=await api('admin/news-auto',{on:$('#ao').checked,freq:$('#af').value,intro:$('#ai').value});draw();note(AUTO.on?'Envoi automatique activé : '+(AUTO.freq==='month'?'le 1er de chaque mois':'chaque lundi')+', seulement s\'il y a de nouveaux articles.':'Envoi automatique désactivé.')}catch(e){note(e.message,1)}};
+window.autoPreview=async()=>{note('Envoi de l\'aperçu…');try{await api('admin/news-auto',{preview:true});note('Aperçu envoyé à ton adresse administrateur (avec le texte d\'introduction enregistré).')}catch(e){note(e.message,1)}};
 const note=(t,err)=>{const e=$('#m');if(e)e.innerHTML=`<span class="${err?'err':'ok'}">${esc(t)}</span>`};
 const pd=s=>{const t=Date.parse(String(s||'').replace(' ','T').replace(/([+-]\d\d)$/,'$1:00'));return isNaN(t)?0:t};
 const fd=t=>t?new Date(t).toLocaleString('fr-FR',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}):'';
 const ST={active:'✅ Abonné(e)',pending:'⏳ En attente de confirmation',unsub:'⛔ Désabonné(e)'};
 
 async function load(){
- try{D=await api('admin/news-list')}catch(e){
+ try{AUTO=await api('admin/news-auto').catch(()=>null);D=await api('admin/news-list')}catch(e){
   $('#v').innerHTML=/2FA/.test(e.message)?'<h1>🔐 Authentification en 2 étapes obligatoire</h1><p>Active-la dans <a href="/#compte">Mon compte, Sécurité</a>, puis reviens ici.</p>':'<h1>Accès refusé</h1><p>Connecte-toi avec un compte administrateur ou employé autorisé sur <a href="/login?next=/newsletter">la page de connexion</a>.</p>';return}
  draw();
 }
@@ -38,6 +41,7 @@ function draw(){
  const c=D.counts;
  $('#v').innerHTML=`<h1>📬 Newsletter</h1><p id="m"></p>
 <div class="cnt"><div class="card"><b>${c.active}</b>abonné(s) actif(s)</div><div class="card"><b>${c.pending}</b>en attente de confirmation</div><div class="card"><b>${c.unsub}</b>désabonné(s)</div></div>
+${AUTO?autoBox():''}
 <div class="card form" style="padding:18px"><h2 style="margin-top:0">Écrire une newsletter</h2>
 <label for="ns">Objet</label><input id="ns" maxlength="150" placeholder="Ex : Les nouveautés de décembre">
 <label>Message</label>${tbar()}<div id="ed" class="ed" contenteditable="true" spellcheck="true"></div>
