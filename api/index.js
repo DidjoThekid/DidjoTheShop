@@ -16,7 +16,9 @@ const SCHEMA=[
  'CREATE TABLE IF NOT EXISTS visits (day date NOT NULL, path text NOT NULL, views int NOT NULL DEFAULT 0, uniq int NOT NULL DEFAULT 0, PRIMARY KEY (day, path))',
  "CREATE TABLE IF NOT EXISTS giftcards (code text PRIMARY KEY, amount_cents int NOT NULL, balance_cents int NOT NULL, status text NOT NULL DEFAULT 'active', buyer_id text, buyer_email text, recipient_name text, recipient_email text, message text, order_id text, source text NOT NULL DEFAULT 'purchase', created_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz)",
  "CREATE TABLE IF NOT EXISTS giftcard_uses (id bigserial PRIMARY KEY, code text NOT NULL, order_id text NOT NULL, amount_cents int NOT NULL, status text NOT NULL DEFAULT 'reserved', t timestamptz NOT NULL DEFAULT now())",
- "CREATE TABLE IF NOT EXISTS login_fails (key text PRIMARY KEY, n int NOT NULL DEFAULT 0, locked_until timestamptz, updated_at timestamptz NOT NULL DEFAULT now())"
+ "CREATE TABLE IF NOT EXISTS login_fails (key text PRIMARY KEY, n int NOT NULL DEFAULT 0, locked_until timestamptz, updated_at timestamptz NOT NULL DEFAULT now())",
+ "CREATE TABLE IF NOT EXISTS newsletter (email text PRIMARY KEY, name text, status text NOT NULL DEFAULT 'pending', token text NOT NULL, source text, created_at timestamptz NOT NULL DEFAULT now(), confirmed_at timestamptz, unsub_at timestamptz)",
+ 'CREATE INDEX IF NOT EXISTS newsletter_token ON newsletter(token)'
 ];
 let READY=null;
 const dbq=async(text,params=[])=>{
@@ -44,6 +46,24 @@ const ok=(pw,h)=>{const a=Buffer.from(hash(pw,h.split(':')[0])),b=Buffer.from(h)
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const mail=(to,subject,html,attachments)=>fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+E.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:E.MAIL_FROM,reply_to:E.MAIL_REPLY_TO,to,subject,html,...(attachments&&attachments.length?{attachments}:{})})}).then(async r=>{if(!r.ok)console.error('Resend',r.status,await r.text());return r.ok}).catch(e=>{console.error('Resend',e);return false});
 const uid=()=>crypto.randomBytes(6).toString('hex');
+/* ---------- Newsletter ---------- */
+const nlHtml=(body,u)=>'<div style="font-family:Arial,sans-serif;font-size:16px;line-height:1.5;color:#142033;max-width:600px">'+body+'<hr style="border:0;border-top:1px solid #e5e7eb;margin:24px 0 12px"><p style="color:#6b7280;font-size:12px">Tu reçois cet e-mail parce que tu t\'es abonné(e) à la newsletter DidjoTheSHOP (contact@teamdtk.fr). <a href="'+u+'">Se désabonner</a></p></div>';
+const nlSet=async(email,name,on,source)=>{
+  if(on)await dbq("INSERT INTO newsletter(email,name,status,token,source,confirmed_at) VALUES($1,$2,'active',$3,$4,now()) ON CONFLICT (email) DO UPDATE SET status='active', name=COALESCE(NULLIF(EXCLUDED.name,''),newsletter.name), confirmed_at=now(), unsub_at=NULL",[email,String(name||'').slice(0,60),crypto.randomBytes(16).toString('hex'),source]);
+  else await dbq("UPDATE newsletter SET status='unsub', unsub_at=now() WHERE email=$1",[email]);
+};
+const nlOn=async email=>(await dbq("SELECT 1 FROM newsletter WHERE email=$1 AND status='active'",[email])).length>0;
+/* Mots de passe : longueur, mélange de caractères, refus des mots de passe courants */
+const COMMON_PW=['12345678','123456789','1234567890','password','motdepasse','azertyui','azerty123','qwertyui','qwerty123','11111111','00000000','iloveyou','admin1234','didjotheshop','teamdtk'];
+const pwProblem=pw=>{pw=String(pw||'');
+  if(pw.length<10)return 'Mot de passe trop court : 10 caractères minimum';
+  if(pw.length>200)return 'Mot de passe trop long (200 caractères maximum)';
+  const k=[/[a-z]/,/[A-Z]/,/\d/,/[^A-Za-z0-9]/].filter(r=>r.test(pw)).length;
+  if(k<3)return 'Mot de passe trop simple : mélange au moins 3 types parmi minuscules, majuscules, chiffres et symboles';
+  const n=pw.toLowerCase().replace(/[^a-z0-9]/g,'');
+  if(COMMON_PW.some(c=>n.includes(c)))return 'Mot de passe trop courant : choisis-en un plus original';
+  return '';
+};
 /* Limitation des connexions : délai progressif puis verrouillage, par IP et par e-mail (compte existant ou non) */
 const lfCheck=async keys=>{const r=await dbq("SELECT COALESCE(MAX(CEIL(EXTRACT(EPOCH FROM (locked_until-now())))),0)::int AS wait FROM login_fails WHERE key=ANY($1::text[]) AND locked_until>now()",[keys]);return r[0]?r[0].wait:0};
 const lfFail=async keys=>{for(const k of keys){
@@ -242,7 +262,7 @@ const invoicePdf=(o,users)=>{
 const MD=(E.MAIL_DOMAIN||'teamdtk.fr').toLowerCase();
 const PERMS={orders:'Commandes : voir, changer le statut, ajouter le suivi',products:'Articles : ajouter, modifier, supprimer, collaborations',contact:'Boîte mail contact (Zoho)',bulkmail:'Envoyer des mails aux clients (onglet Envoi mail)',shipping:'Modifier les frais de livraison'};
 const LEGACY=['orders','products','contact','bulkmail','shipping'];
-const PERMP={'admin/product':'products','admin/upload':'products','admin/order':'orders','admin/mail-html':'bulkmail','admin/shipping':'shipping','admin/reviews':'products','admin/review-decide':'products','admin/notes':'orders','admin/note-add':'orders'};
+const PERMP={'admin/news-list':'bulkmail','admin/news-send':'bulkmail','admin/product':'products','admin/upload':'products','admin/order':'orders','admin/mail-html':'bulkmail','admin/shipping':'shipping','admin/reviews':'products','admin/review-decide':'products','admin/notes':'orders','admin/note-add':'orders'};
 const RESERVED=['www','mail','smtp','imap','pop','api','send','inbound','resend','ftp','admin','shop','autodiscover','didjotheshop','ns1','ns2'];
 const DEFSV=[
   {id:'support',name:'Support',sub:'support',alias:'support',perms:['orders','products','contact','bulkmail','shipping'],approveMail:true,approveActions:true}
@@ -303,8 +323,9 @@ const hotp=(secret,step)=>{const m=Buffer.alloc(8);m.writeBigUInt64BE(BigInt(ste
 const totpCheck=(secret,code,last=0)=>{if(!/^\d{6}$/.test(code))return 0;const now=Math.floor(Date.now()/3e4);for(let d=-1;d<=1;d++){const st=now+d;if(st>last&&hotp(secret,st)===code)return st}return 0};
 
 /* Actions d'employés qui doivent être validées par l'admin principal */
-const EMP_OK=['admin/data','admin/upload','admin/requests','admin/mail/','admin/mbx/','admin/product','admin/mail-html','admin/order','admin/shipping','admin/reviews','admin/review-decide','admin/notes','admin/note-add'];
+const EMP_OK=['admin/news-list','admin/news-send','admin/data','admin/upload','admin/requests','admin/mail/','admin/mbx/','admin/product','admin/mail-html','admin/order','admin/shipping','admin/reviews','admin/review-decide','admin/notes','admin/note-add'];
 const precheck=(p,b)=>{
+  if(p==='admin/news-send'&&(!String(b.subject||'').trim()||!text(clean(b.html))))return 'Objet et message requis';
   if(p==='admin/product'&&!b.del){if(!String(b.name||'').trim()||!(Number(b.price)>0))return 'Nom et prix requis';const c=collabOf(b.collab);if(c.err)return c.err;if(b.options!==undefined){const oo=optsOf(b.options);if(oo.err)return oo.err}}
   if(p==='admin/mail-html'&&(!String(b.subject||'').trim()||!text(clean(b.html))))return 'Objet et message requis';
   if(p==='admin/mail/send'&&(!addr(b.to)||!String(b.subject||'').trim()||!text(clean(b.html))))return 'Destinataire, objet et message requis';
@@ -314,6 +335,7 @@ const precheck=(p,b)=>{
   return '';
 };
 const labelOf=(p,b,nm)=>({
+  'admin/news-send':`Envoi de la newsletter : ${String(b.subject||'').slice(0,80)}${b.test?' (test)':''}`,
   'admin/product':b.del?`Suppression de l'article « ${nm||b.id} »`:b.id?`Modification de l'article « ${String(b.name||nm||'').slice(0,60)} »`:`Ajout de l'article « ${String(b.name||'').slice(0,60)} »`,
   'admin/mail-html':`Envoi d'un mail à ${b.other||(b.to==='all'||!b.to?'tous les clients':b.to)} : ${String(b.subject||'').slice(0,80)}`,
   'admin/mail/send':`Mail (boîte Zoho) à ${addr(b.to)} : ${String(b.subject||'').slice(0,80)}`,
@@ -351,7 +373,7 @@ async function main(req,res){
   const admin=!!user&&user.email===(E.ADMIN_EMAIL||'').toLowerCase();
   const emp=!!user&&!admin&&!!user.employee,staff=admin||emp;req._st=staff;
   const ip=String(req.headers['x-real-ip']||(req.headers['x-forwarded-for']||'').split(',')[0]||'?').trim();
-  const RLR={login:[15,6e5],register:[5,36e5],verify:[20,6e5],'set-password':[10,6e5],'email/change':[5,36e5],order:[30,6e5],'cart/save':[60,6e5],'review/add':[10,36e5],'giftcard/check':[10,6e5],'giftcard/buy':[10,36e5],'giftcard/send':[5,36e5]};
+  const RLR={login:[15,6e5],register:[5,36e5],verify:[20,6e5],'set-password':[10,6e5],'email/change':[5,36e5],order:[30,6e5],'cart/save':[60,6e5],'review/add':[10,36e5],'giftcard/check':[10,6e5],'giftcard/buy':[10,36e5],'giftcard/send':[5,36e5],'newsletter/subscribe':[5,36e5],'newsletter/set':[20,36e5]};
   if(RLR[path]&&limited(path+'|'+ip,RLR[path][0],RLR[path][1]))return send(429,{error:'Trop de requêtes : réessaie dans quelques minutes'});
   const start=u=>{const age=(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)?43200:2592000;const p=Buffer.from(JSON.stringify({id:u.id,exp:Date.now()+age*1000,v:u.sv||0})).toString('base64url');setCk(p+'.'+sign(p),age)};
   const pub=u=>({tour:!!u.newcomer&&!u.tourDone,needs2fa:(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||!!u.employee)&&!u.totp,name:u.name,email:u.email,admin:u.email===(E.ADMIN_EMAIL||'').toLowerCase(),totp:!!u.totp,address:u.address||'',employee:!!u.employee,unsubscribed:!!u.unsubscribed,seller:u.seller?{status:u.seller.status,shop:u.seller.shop}:null});
@@ -364,6 +386,7 @@ async function main(req,res){
   };
   /* Mail de bienvenue (une seule fois, à la première connexion d'un nouveau client) */
   const welcome=async u=>{
+    if(u.nlOptin){delete u.nlOptin;await wr('users',users);await nlSet(u.email,u.name,true,'inscription')}
     if(!u.newcomer||u.welcomed)return;
     u.welcomed=true;await wr('users',users);
     await mail(u.email,'Bienvenue chez DidjoTheSHOP !',`<div style="font-family:Arial,sans-serif;color:#142033;max-width:560px"><h2>Bienvenue ${esc(u.name)} 👋</h2><p>Ton compte est prêt. Voici comment profiter du site en une minute :</p><ol style="line-height:1.7"><li><b>La boutique</b> : parcours les articles sur l'accueil. Les collaborations sont en haut et la barre de recherche t'aide à trouver un article.</li><li><b>Les fiches article</b> : photos, description, avis clients et options à choisir (taille, couleur…).</li><li><b>Le panier</b> : ajuste les quantités, renseigne ton adresse, puis « Commander et payer ». Le paiement est sécurisé par Stripe et tu peux y saisir un code promo.</li><li><b>DidjoTheSHOP Plus</b> : 9,99 € par mois ou 99,99 € par an pour la livraison offerte et plus rapide en point relais.</li><li><b>Ton compte</b> : suis tes commandes, télécharge tes factures en PDF, gère tes informations et active l'authentification en 2 étapes.</li></ol><p><a href="${origin}">Ouvrir la boutique</a></p><p style="color:#6b7280;font-size:13px">Une question ? Écris-nous à contact@teamdtk.fr.</p></div>`);
@@ -464,6 +487,16 @@ async function main(req,res){
     if(all)o.transferred=true;
   };
 
+  /* Envoi de la newsletter : un mail par abonné, avec lien et en-têtes de désinscription en un clic */
+  const nlSend=async(rows,subject,body)=>{let sent=0;
+    for(let i=0;i<rows.length;i+=100){
+      const chunk=rows.slice(i,i+100);
+      const r=await fetch('https://api.resend.com/emails/batch',{method:'POST',headers:{Authorization:'Bearer '+E.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify(chunk.map(s=>{const u=origin+'/api/newsletter/unsub?t='+s.token;return{from:E.MAIL_FROM,reply_to:E.MAIL_REPLY_TO,to:[s.email],subject,html:nlHtml(body,u),headers:{'List-Unsubscribe':'<'+u+'>','List-Unsubscribe-Post':'List-Unsubscribe=One-Click'}}}))});
+      if(r.ok)sent+=chunk.length;else console.error('Resend newsletter',r.status,await r.text());
+      if(i+100<rows.length)await new Promise(x=>setTimeout(x,600));
+    }
+    return sent;
+  };
   /* Actions sensibles : l'admin les exécute, un employé les soumet à validation */
   const GATED={
     'admin/product':async b=>{
@@ -498,6 +531,17 @@ async function main(req,res){
       const changed=o.status!==b.status||o.tracking!==b.tracking;o.status=b.status;o.tracking=String(b.tracking||'').slice(0,80);o.archived=o.status==='Livré';await wr('orders',orders);
       if(changed&&['Expédié','En cours de livraison','Livré'].includes(o.status))await mail(o.email,`Commande ${o.id} : ${o.status}`,`<p>Ta commande <b>${o.id}</b> est maintenant : <b>${esc(o.status)}</b>.</p>${o.tracking?`<p>Code de suivi : <b>${esc(o.tracking)}</b></p>`:''}`);
       return[200,{}];
+    },
+    'admin/news-send':async b=>{
+      const subject=String(b.subject||'').trim().slice(0,150),body=clean(b.html);
+      if(!subject||!text(body))return[400,{error:'Objet et message requis'}];
+      if(b.test){const to=String(E.ADMIN_EMAIL||'').toLowerCase();if(!to)return[400,{error:'ADMIN_EMAIL manquant dans Vercel'}];const n=await nlSend([{email:to,token:'0'.repeat(32)}],'[TEST] '+subject,body);return n?[200,{sent:n,test:true}]:[502,{error:"Resend a refusé l'envoi : vérifie la clé API et le domaine"}]}
+      const rows=await dbq("SELECT email,token FROM newsletter WHERE status='active' ORDER BY created_at LIMIT 1000");
+      if(!rows.length)return[400,{error:"Aucun abonné à qui envoyer pour le moment"}];
+      const sent=await nlSend(rows,subject,body);
+      const h=await rd('newsletters',[]);h.unshift({id:uid(),subject,date:Date.now(),sent,total:rows.length});await wr('newsletters',h.slice(0,30));
+      if(!sent)return[502,{error:"Resend a refusé l'envoi : vérifie la clé API et le domaine"}];
+      return[200,{sent,total:rows.length}];
     },
     'admin/shipping':async b=>{await wr('settings',{shipping:Math.max(0,Math.round(Number(b.shipping)*100)||0)});return[200,{}]},
     'admin/mail/send':async b=>{
@@ -631,6 +675,30 @@ async function main(req,res){
     return send(200,{ok:true,delivered:done.size});
   }
 
+  /* ---------- Newsletter publique : inscription avec confirmation, désinscription en un clic ---------- */
+  const nlPage=(title,msg,btn)=>`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · DidjoTheSHOP</title><style>body{font-family:Arial,sans-serif;background:#f9fafb;color:#142033;margin:0;padding:24px}.c{max-width:480px;margin:40px auto;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:24px;text-align:center}button{margin-top:12px;padding:10px 18px;border:0;border-radius:10px;background:#4f46e5;color:#fff;font-size:15px;cursor:pointer}</style></head><body><div class="c"><h2>${esc(title)}</h2><p>${msg}</p>${btn||''}<p><a href="/">← Retour à la boutique</a></p></div></body></html>`;
+  const nlHtmlOut=(code,h)=>{res.setHeader('Content-Type','text/html; charset=utf-8');return res.status(code).end(h)};
+  if(path==='newsletter/subscribe'){
+    if(req.method!=='POST')return send(405,{error:'Méthode refusée'});
+    const em=String(b.email||'').trim().toLowerCase().slice(0,120);
+    if(!/^\S+@\S+\.\S+$/.test(em))return send(400,{error:'Adresse e-mail invalide'});
+    const r=await dbq("INSERT INTO newsletter(email,name,status,token,source) VALUES($1,'','pending',$2,'site') ON CONFLICT (email) DO UPDATE SET status=CASE WHEN newsletter.status='active' THEN 'active' ELSE 'pending' END, token=CASE WHEN newsletter.status='active' THEN newsletter.token ELSE EXCLUDED.token END RETURNING status,token",[em,crypto.randomBytes(16).toString('hex')]);
+    if(r[0].status==='pending')await mail(em,'Confirme ton inscription à la newsletter DidjoTheSHOP',`<div style="font-family:Arial,sans-serif;color:#142033"><p>Tu as demandé à recevoir la newsletter DidjoTheSHOP (nouveautés et offres).</p><p><a href="${origin}/api/newsletter/confirm?t=${r[0].token}">Confirmer mon inscription</a></p><p style="color:#6b7280;font-size:13px">Si tu n'es pas à l'origine de cette demande, ignore ce mail : tu ne recevras rien.</p></div>`);
+    return send(200,{message:"Merci ! Si cette adresse n'est pas déjà inscrite, un e-mail de confirmation vient de t'être envoyé : clique sur le lien qu'il contient pour valider ton inscription."});
+  }
+  if(path==='newsletter/confirm'){
+    const t=String(qs.get('t')||'');
+    if(!/^[a-f0-9]{32}$/.test(t))return nlHtmlOut(400,nlPage('Lien invalide','Ce lien de confirmation est invalide ou a expiré.'));
+    const r=await dbq("UPDATE newsletter SET status='active', confirmed_at=now(), unsub_at=NULL WHERE token=$1 AND status IN ('pending','active') RETURNING email",[t]);
+    return r.length?nlHtmlOut(200,nlPage('Inscription confirmée ✅','Merci ! Tu recevras désormais la newsletter DidjoTheSHOP. Tu peux te désabonner à tout moment depuis chaque e-mail.')):nlHtmlOut(400,nlPage('Lien invalide','Ce lien de confirmation est invalide ou a expiré. Tu peux te réinscrire depuis le bas de la page d\'accueil.'));
+  }
+  if(path==='newsletter/unsub'){
+    const t=String(qs.get('t')||'');
+    if(!/^[a-f0-9]{32}$/.test(t))return nlHtmlOut(400,nlPage('Lien invalide','Ce lien de désinscription est invalide.'));
+    if(req.method==='POST'){await dbq("UPDATE newsletter SET status='unsub', unsub_at=now() WHERE token=$1",[t]);return nlHtmlOut(200,nlPage('Désinscription confirmée','Tu ne recevras plus la newsletter DidjoTheSHOP.'))}
+    return nlHtmlOut(200,nlPage('Se désabonner de la newsletter','Confirme que tu ne veux plus recevoir la newsletter DidjoTheSHOP.',`<form method="POST" action="/api/newsletter/unsub?t=${t}"><button>Me désabonner</button></form>`));
+  }
+
   const MT=await rd('maintenance',{on:false});
   if(path==='maintenance')return send(200,{on:!!MT.on});
   if(MT.on&&!admin&&!['me','logout','verify'].includes(path)){
@@ -648,7 +716,7 @@ async function main(req,res){
     if(need&&!can(need))return send(403,{error:"Ton service n'a pas accès à cette fonction"});
     const G=GATED[path];
     if(G){
-      const mailT=path==='admin/mail-html'||path==='admin/mail/send'||path==='admin/mbx/send';
+      const mailT=path==='admin/mail-html'||path==='admin/mail/send'||path==='admin/mbx/send'||path==='admin/news-send';
       const must=emp&&(mailT?(my?my.approveMail!==false:true):(my?my.approveActions!==false:true));
       if(!must){const[c,o]=await G(b,{by:user});return send(c,o)}
       const er=precheck(path,b);if(er)return send(400,{error:er});
@@ -678,14 +746,15 @@ async function main(req,res){
     return send(200,{count:agg[0]?agg[0].n:0,avg:agg[0]&&agg[0].avg?Math.round(agg[0].avg*10)/10:0,list,can,mine});
   }
   if(path==='products')return send(200,{descLimit:clampLimit((await rd('flags',{})).descLimit),products:(await rd('products',[])).map(pubP).sort((a,b)=>!!b.collab-!!a.collab),shipping:(await rd('settings',{shipping:0})).shipping});
-  if(path==='me')return send(200,user?pub(user):null);
+  if(path==='me')return send(200,user?{...pub(user),newsletter:await nlOn(user.email)}:null);
   if(path==='logout'){setCk('',0);return send(200,{})}
   if(path==='register'){
     const email=String(b.email||'').trim().toLowerCase(),name=String(b.name||'').trim().slice(0,60);
     if(email===(E.ADMIN_EMAIL||'').toLowerCase())return send(403,{error:'Cette adresse est réservée'});
-    if(!name||!/^\S+@\S+\.\S+$/.test(email)||String(b.password||'').length<8)return send(400,{error:'Nom, email valide et mot de passe de 8 caractères minimum requis'});
+    if(!name||!/^\S+@\S+\.\S+$/.test(email))return send(400,{error:'Nom et email valide requis'});
+    {const pe=pwProblem(b.password);if(pe)return send(400,{error:pe})}
     if(users.some(u=>u.email===email))return send(409,{error:'Un compte existe déjà avec cet email'});
-    const u={id:uid(),name,email,hash:hash(b.password),banned:false,created:Date.now(),newcomer:true};
+    const u={id:uid(),name,email,hash:hash(b.password),banned:false,created:Date.now(),newcomer:true,nlOptin:b.newsletter==='on'||b.newsletter===true};
     users.push(u);return issue(u);
   }
   if(path==='login'){
@@ -719,16 +788,17 @@ async function main(req,res){
     if(!crypto.timingSafeEqual(Buffer.from(g),Buffer.from(u.code.h))){u.code.tries++;if(u.code.tries>=5)delete u.code;await wr('users',users);return send(400,{error:'Code incorrect'})}
     delete u.code;delete u.pend;u.verified=true;await wr('users',users);start(u);await welcome(u);if(u.email===(E.ADMIN_EMAIL||'').toLowerCase()||u.employee)await auditAdd(u.id,u.name,'Connexion','code par mail');return send(200,pub(u));
   }
-  if(path==='employees')return send(200,users.filter(u=>u.employee&&!u.banned).map(u=>({name:u.name,email:u.email})));
+  if(path==='employees')return send(200,users.filter(u=>u.employee&&!u.banned).map(u=>({name:u.name})));
   if(path==='product'){const id=qs.get('id');const p=(await rd('products',[])).find(x=>x.id===id);if(!p)return send(404,{error:'Article introuvable'});const s=p.sellerId&&users.find(u=>u.id===p.sellerId);return send(200,{...pubP(p),seller:s&&s.seller?s.seller.shop:''})}
   if(path==='set-password'){
     const t=String(b.token||''),u=users.find(x=>x.invite&&x.invite.h===sign('i'+t));
     if(!t||!u||u.invite.exp<Date.now())return send(400,{error:"Lien invalide ou expiré : demande un nouveau mail à l'administrateur"});
-    if(String(b.password||'').length<8)return send(400,{error:'8 caractères minimum'});
+    {const pe=pwProblem(b.password);if(pe)return send(400,{error:pe})}
     u.hash=hash(String(b.password));u.sv=(u.sv||0)+1;delete u.invite;u.verified=true;await wr('users',users);return send(200,{});
   }
   if(!user)return send(401,{error:'Connecte-toi pour continuer'});
 
+  if(path==='newsletter/set'){await nlSet(user.email,user.name,!!b.on,'compte');return send(200,{on:!!b.on})}
   if(path==='giftcard/buy'){
     if(!stripe)return send(500,{error:'STRIPE_SECRET_KEY manquant dans les variables Vercel'});
     const amount=Math.round(Number(b.amount));
@@ -800,7 +870,7 @@ async function main(req,res){
   if(path==='password'){
     if(admin)return send(400,{error:'Le mot de passe admin se change dans les variables Vercel (ADMIN_PASSWORD)'});
     const er=await pwCheck(b.current);if(er)return send(401,{error:er});
-    if(String(b.next||'').length<8)return send(400,{error:'Le nouveau mot de passe doit faire 8 caractères minimum'});
+    {const pe=pwProblem(b.next);if(pe)return send(400,{error:pe})}
     user.hash=hash(String(b.next));user.sv=(user.sv||0)+1;await wr('users',users);start(user);return send(200,{});
   }
   if(path==='email/change'){
@@ -952,6 +1022,12 @@ async function main(req,res){
   }
 
   const NOADM=()=>send(403,{error:"Action réservée à l'administrateur principal"});
+  if(path==='admin/news-list'){
+    const cnt={active:0,pending:0,unsub:0};
+    for(const x of await dbq('SELECT status,count(*)::int AS n FROM newsletter GROUP BY status'))cnt[x.status]=x.n;
+    const subs=await dbq('SELECT email,name,status,source,created_at::text AS created_at FROM newsletter ORDER BY created_at DESC LIMIT 2000');
+    return send(200,{counts:cnt,subs,history:await rd('newsletters',[])});
+  }
   if(path==='admin/giftcards'){
     if(!admin)return NOADM();
     const sm=(await dbq("SELECT count(*)::int AS n, coalesce(sum(amount_cents),0)::int AS sold, coalesce(sum(balance_cents) FILTER (WHERE status='active' AND (expires_at IS NULL OR expires_at > now())),0)::int AS bal FROM giftcards"))[0];
