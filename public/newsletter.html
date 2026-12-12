@@ -1,0 +1,64 @@
+<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Newsletter · Admin DidjoTheSHOP</title><link rel="stylesheet" href="/style.css">
+<style>
+main{max-width:980px;margin:0 auto;padding:20px 14px 80px}
+.cnt{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:14px 0}
+.cnt .card{padding:14px 16px;text-align:center}.cnt b{display:block;font-size:1.8rem}
+.tb{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border:1px solid var(--line);border-bottom:0;border-radius:10px 10px 0 0;background:var(--card)}
+.tb button,.tb select,.tb input{width:auto;padding:6px 10px;font-size:.9rem}.tb input[type=color]{padding:2px;height:34px;width:42px}
+.ed{min-height:260px;border:1px solid var(--line);border-radius:0 0 10px 10px;padding:14px;background:#fff;color:#142033;overflow:auto;line-height:1.5}.ed a{color:#2456f5}
+.tw{overflow-x:auto}
+</style></head><body>
+<header><b>Newsletter · DidjoTheSHOP</b><a href="/admin">← Panel admin</a><a href="/">Voir la boutique</a></header>
+<main id="v">Chargement…</main>
+<script>
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const api=async(p,b)=>{const r=await fetch('/api/'+p,b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Erreur');return j};
+const PEND="⏳ Demande envoyée : l'administrateur principal doit l'accepter (il a reçu un mail).";
+let D=null;
+const note=(t,err)=>{const e=$('#m');if(e)e.innerHTML=`<span class="${err?'err':'ok'}">${esc(t)}</span>`};
+const pd=s=>{const t=Date.parse(String(s||'').replace(' ','T').replace(/([+-]\d\d)$/,'$1:00'));return isNaN(t)?0:t};
+const fd=t=>t?new Date(t).toLocaleString('fr-FR',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+const ST={active:'✅ Abonné(e)',pending:'⏳ En attente de confirmation',unsub:'⛔ Désabonné(e)'};
+
+async function load(){
+ try{D=await api('admin/news-list')}catch(e){
+  $('#v').innerHTML=/2FA/.test(e.message)?'<h1>🔐 Authentification en 2 étapes obligatoire</h1><p>Active-la dans <a href="/#compte">Mon compte, Sécurité</a>, puis reviens ici.</p>':'<h1>Accès refusé</h1><p>Connecte-toi avec un compte administrateur ou employé autorisé sur <a href="/login?next=/newsletter">la page de connexion</a>.</p>';return}
+ draw();
+}
+const TB=[['bold','<b>G</b>','Gras'],['italic','<i>I</i>','Italique'],['underline','<u>S</u>','Souligné'],['justifyLeft','⬅','Aligner à gauche'],['justifyCenter','↔','Centrer'],['insertUnorderedList','• Liste','Liste à puces'],['insertOrderedList','1. Liste','Liste numérotée'],['insertHorizontalRule','— Ligne','Ligne de séparation'],['removeFormat','✕ Effacer','Effacer la mise en forme'],['undo','↶','Annuler'],['redo','↷','Rétablir']];
+const tbar=()=>`<div class="tb"><select onchange="sz(this.value);this.value=''"><option value="">Taille</option><option value="3">Normal</option><option value="5">Grand</option><option value="6">Très grand</option><option value="h">Titre</option><option value="p">Paragraphe</option></select>${TB.map(([c,l,t])=>`<button type="button" class="alt" title="${t}" onmousedown="event.preventDefault()" onclick="fmt('${c}')">${l}</button>`).join('')}<button type="button" class="alt" onmousedown="event.preventDefault()" onclick="lnk()">🔗 Lien</button><input type="color" value="#142033" title="Couleur du texte" onchange="fmt('foreColor',this.value)"></div>`;
+let lastR=null;
+document.addEventListener('selectionchange',()=>{const s=getSelection();if(!s.rangeCount)return;const n=s.anchorNode,el=n&&(n.nodeType===1?n:n.parentElement);if(el&&el.closest&&el.closest('#ed'))lastR=s.getRangeAt(0).cloneRange()});
+const back=()=>{const e=$('#ed');if(!e)return false;e.focus();if(lastR){const s=getSelection();s.removeAllRanges();s.addRange(lastR)}return true};
+window.fmt=(c,v)=>{if(!back())return;document.execCommand(c,false,v)};
+window.sz=v=>{if(!v)return;if(!back())return;if(v==='h')document.execCommand('formatBlock',false,'h2');else if(v==='p')document.execCommand('formatBlock',false,'p');else document.execCommand('fontSize',false,v)};
+window.lnk=()=>{if(!back())return;const s=getSelection(),has=s&&!s.isCollapsed,saved=lastR;const u=prompt('Adresse du lien (https://…)');if(!u)return;if(!/^(https?:\/\/|mailto:)/i.test(u))return alert('Le lien doit commencer par https:// ou mailto:');lastR=saved;back();if(has)document.execCommand('createLink',false,u);else{const t=prompt('Texte du lien');if(t)document.execCommand('insertHTML',false,'<a href="'+esc(u)+'">'+esc(t)+'</a>')}};
+
+function draw(){
+ const c=D.counts;
+ $('#v').innerHTML=`<h1>📬 Newsletter</h1><p id="m"></p>
+<div class="cnt"><div class="card"><b>${c.active}</b>abonné(s) actif(s)</div><div class="card"><b>${c.pending}</b>en attente de confirmation</div><div class="card"><b>${c.unsub}</b>désabonné(s)</div></div>
+<div class="card form" style="padding:18px"><h2 style="margin-top:0">Écrire une newsletter</h2>
+<label for="ns">Objet</label><input id="ns" maxlength="150" placeholder="Ex : Les nouveautés de décembre">
+<label>Message</label>${tbar()}<div id="ed" class="ed" contenteditable="true" spellcheck="true"></div>
+<p class="mut" style="font-size:13px">Un lien « Se désabonner » est ajouté automatiquement en bas de chaque mail, avec la désinscription en un clic proposée par les messageries. Tu peux envoyer jusqu'à 1000 abonnés par envoi.</p>
+<p class="row"><button class="alt" onclick="send(true)">Envoyer un test à moi</button><button onclick="send(false)">Envoyer à ${c.active} abonné(s)</button></p></div>
+<h2>Historique des envois</h2><div class="tw"><table>${(D.history||[]).map(h=>`<tr><td><b>${esc(h.subject)}</b><br><span class="mut">${fd(h.date)}</span></td><td>${h.sent} / ${h.total} envoyé(s)</td></tr>`).join('')||'<tr><td>Aucun envoi pour le moment.</td></tr>'}</table></div>
+<h2>Abonnés</h2><div class="card form" style="padding:14px"><div class="fgrid"><div><label for="q">Rechercher</label><input id="q" placeholder="E-mail ou nom" oninput="flt(this.value)"></div></div><p class="row"><button class="alt" onclick="csv()">⬇️ Exporter la liste (CSV)</button></p></div>
+<div class="tw"><table>${(D.subs||[]).map(s=>`<tr data-s="${esc((s.email+' '+(s.name||'')).toLowerCase())}"><td><b>${esc(s.email)}</b>${s.name?'<br><span class="mut">'+esc(s.name)+'</span>':''}</td><td>${ST[s.status]||esc(s.status)}</td><td class="mut">${s.source==='inscription'?'À l\'inscription':s.source==='compte'?'Depuis le compte':'Formulaire du site'}<br>${fd(pd(s.created_at))}</td></tr>`).join('')||'<tr><td>Aucun abonné.</td></tr>'}</table></div>
+<p class="mut" style="font-size:13px">Seules les personnes ayant confirmé leur inscription (par le lien reçu par mail, ou en cochant la case à la création du compte) reçoivent la newsletter. Pour supprimer définitivement les données d'une personne, écris-nous à contact@teamdtk.fr.</p>`;
+}
+window.flt=v=>{v=v.trim().toLowerCase();document.querySelectorAll('tr[data-s]').forEach(r=>r.style.display=r.dataset.s.includes(v)?'':'none')};
+window.send=async test=>{
+ const subject=$('#ns').value.trim(),html=$('#ed').innerHTML;
+ if(!subject||!$('#ed').textContent.trim())return note('Écris un objet et un message',1);
+ if(!confirm(test?'Envoyer un test à ton adresse administrateur ?':'Envoyer cette newsletter à '+D.counts.active+' abonné(s) ? Cette action est définitive.'))return;
+ note('Envoi en cours, ne ferme pas la page…');
+ try{const r=await api('admin/news-send',{subject,html,test});
+  if(r.pending)return note(PEND);
+  note(test?'Test envoyé à ton adresse administrateur.':'Newsletter envoyée : '+r.sent+' / '+r.total+' mail(s).');
+  if(!test)await load()}catch(e){note(e.message,1)}};
+const csvCell=v=>{let t=String(v??'').replace(/[\r\n]+/g,' / ');if(/^[=+\-@\t]/.test(t))t="'"+t;return '"'+t.replace(/"/g,'""')+'"'};
+window.csv=()=>{const rows=[['E-mail','Nom','Statut','Origine','Inscrit le'],...(D.subs||[]).map(s=>[s.email,s.name||'',s.status==='active'?'abonné':s.status==='pending'?'en attente':'désabonné',s.source||'',fd(pd(s.created_at))])];const txt='\ufeff'+rows.map(r=>r.map(csvCell).join(';')).join('\r\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([txt],{type:'text/csv;charset=utf-8'}));a.download='newsletter-abonnes-'+new Date().toISOString().slice(0,10)+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)};
+load();
+</script></body></html>
