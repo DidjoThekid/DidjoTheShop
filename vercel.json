@@ -1,4 +1,4 @@
-{
+´{
   "rewrites": [
     {
       "source": "/api/:p*",
@@ -7,6 +7,10 @@
     {
       "source": "/admin",
       "destination": "/admin.html"
+    },
+    {
+      "source": "/newsletter",
+      "destination": "/newsletter.html"
     },
     {
       "source": "/login",
@@ -190,6 +194,29 @@
           "value": "no-store, max-age=0"
         }
       ]
+    },
+    {
+      "source": "/newsletter",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store, max-age=0"
+        }
+      ]
+    },
+    {
+      "source": "/newsletter.html",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store, max-age=0"
+        }
+      ]
     }
-  ]
+  ],
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60
+    }
+  }
 }
