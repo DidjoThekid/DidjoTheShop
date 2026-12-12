@@ -497,6 +497,11 @@ async function main(req,res){
     }
     return sent;
   };
+  /* Newsletter automatique : mail des nouveaux articles */
+  const nlDigest=(fresh,intro)=>{
+    const cards=fresh.slice(0,12).map(p=>`<div style="border:1px solid #e5e7eb;border-radius:12px;padding:12px;margin:12px 0">${/^https:/.test(p.image||'')?`<img src="${esc(p.image)}" alt="" style="max-width:100%;border-radius:8px">`:''}<h3 style="margin:8px 0 4px">${esc(p.name)}</h3><p style="margin:0 0 8px;color:#374151">${esc(String(p.desc||'').slice(0,160))}${String(p.desc||'').length>160?'…':''}</p><p style="margin:0 0 8px"><b>${eurc(p.price)}${p.sub?' / mois':''}</b></p><a href="${origin}/p/${p.id}" style="display:inline-block;background:#4f46e5;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none">Découvrir</a></div>`).join('');
+    return `<h2 style="margin:0 0 8px">Les nouveautés DidjoTheSHOP</h2>${intro?`<p>${esc(intro).replace(/\n/g,'<br>')}</p>`:''}${cards}`;
+  };
   /* Actions sensibles : l'admin les exécute, un employé les soumet à validation */
   const GATED={
     'admin/product':async b=>{
@@ -638,6 +643,25 @@ async function main(req,res){
       await dbq("DELETE FROM audit WHERE t < now() - interval '365 days'");await dbq('DELETE FROM visits WHERE day < CURRENT_DATE - 760');
       await dbq("DELETE FROM carts WHERE updated_at < now() - interval '30 days'");await dbq("DELETE FROM kv WHERE name LIKE 'settle-%' AND updated_at < now() - interval '1 day'");
     }catch(e){out.cleanError=e.message}
+    try{
+      const na=await rd('nlauto',{on:false,freq:'week',intro:'',seen:[],lastSent:0}),d=new Date();
+      const due=na.on&&(na.freq==='month'?d.getUTCDate()===1:d.getUTCDay()===1)&&Date.now()-(na.lastSent||0)>6*864e5;
+      if(due){
+        const ps=await rd('products',[]),fresh=ps.filter(p=>!(na.seen||[]).includes(p.id)&&p.stock!==0);
+        if(fresh.length){
+          const rows=await dbq("SELECT email,token FROM newsletter WHERE status='active' ORDER BY created_at LIMIT 1000");
+          if(rows.length){
+            const prev={seen:na.seen,lastSent:na.lastSent};
+            na.seen=ps.map(p=>p.id);na.lastSent=Date.now();await wr('nlauto',na);
+            const subject=fresh.length===1?'Nouveau chez DidjoTheSHOP : '+fresh[0].name:'Les nouveautés DidjoTheSHOP';
+            const sent=await nlSend(rows,subject,nlDigest(fresh,na.intro));
+            if(!sent){na.seen=prev.seen;na.lastSent=prev.lastSent;await wr('nlauto',na)}
+            else{const h=await rd('newsletters',[]);h.unshift({id:uid(),subject:subject+' (automatique)',date:Date.now(),sent,total:rows.length});await wr('newsletters',h.slice(0,30))}
+            out.newsletterAuto=sent;
+          }
+        }
+      }
+    }catch(e){out.newsletterError=e.message}
     await auditAdd('','Tâche automatique','Sauvegarde et nettoyage quotidiens',JSON.stringify(out).slice(0,300));
     return send(200,out);
   }
@@ -1022,6 +1046,24 @@ async function main(req,res){
   }
 
   const NOADM=()=>send(403,{error:"Action réservée à l'administrateur principal"});
+  if(path==='admin/news-auto'){
+    if(!admin)return NOADM();
+    const cur=await rd('nlauto',{on:false,freq:'week',intro:'',seen:[],lastSent:0}),view=()=>({on:!!cur.on,freq:cur.freq==='month'?'month':'week',intro:cur.intro||'',lastSent:cur.lastSent||0});
+    if(req.method==='POST'){
+      const ps=await rd('products',[]);
+      if(b.preview){
+        const to=String(E.ADMIN_EMAIL||'').toLowerCase();if(!to)return send(400,{error:'ADMIN_EMAIL manquant dans Vercel'});
+        if(!ps.length)return send(400,{error:"Aucun article en ligne pour faire l'aperçu"});
+        const n=await nlSend([{email:to,token:'0'.repeat(32)}],'[APERÇU] Les nouveautés DidjoTheSHOP',nlDigest(ps.slice(-3),cur.intro||''));
+        return n?send(200,{preview:true}):send(502,{error:"Resend a refusé l'envoi : vérifie la clé API et le domaine"});
+      }
+      const on=!!b.on;
+      if(on&&!cur.on)cur.seen=ps.map(p=>p.id);
+      cur.on=on;cur.freq=b.freq==='month'?'month':'week';cur.intro=String(b.intro||'').trim().slice(0,500);
+      await wr('nlauto',cur);return send(200,view());
+    }
+    return send(200,view());
+  }
   if(path==='admin/news-list'){
     const cnt={active:0,pending:0,unsub:0};
     for(const x of await dbq('SELECT status,count(*)::int AS n FROM newsletter GROUP BY status'))cnt[x.status]=x.n;
